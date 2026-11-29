@@ -1,11 +1,13 @@
 // Copyright 2000-2024 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
 package com.jetbrains.lang.dart.ide.documentation;
 
+import com.intellij.markdown.utils.doc.DocMarkdownToHtmlConverter;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.NlsSafe;
 import com.intellij.openapi.util.text.StringUtil;
 import com.intellij.psi.PsiComment;
 import com.intellij.psi.PsiElement;
+import com.intellij.psi.PsiErrorElement;
 import com.intellij.psi.PsiFile;
 import com.intellij.psi.PsiWhiteSpace;
 import com.intellij.psi.tree.IElementType;
@@ -13,9 +15,12 @@ import com.intellij.psi.util.PsiTreeUtil;
 import com.intellij.util.ArrayUtil;
 import com.intellij.util.SmartList;
 import com.jetbrains.lang.dart.DartBundle;
+import com.jetbrains.lang.dart.DartLanguage;
+import com.jetbrains.lang.dart.DartTokenTypes;
 import com.jetbrains.lang.dart.DartTokenTypesSets;
 import com.jetbrains.lang.dart.psi.*;
 import com.jetbrains.lang.dart.sdk.DartSdk;
+import com.jetbrains.lang.dart.util.DartClassResolveResult;
 import com.jetbrains.lang.dart.util.DartGenericSpecialization;
 import com.jetbrains.lang.dart.util.DartPresentableUtil;
 import com.jetbrains.lang.dart.util.DartResolveUtil;
@@ -27,6 +32,7 @@ import org.jetbrains.annotations.Nullable;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.regex.Pattern;
 
 import static com.intellij.markdown.utils.MarkdownToHtmlConverterKt.convertMarkdownToHtml;
 
@@ -37,6 +43,8 @@ public final class DartDocUtil {
   private static final String NBSP = "&nbsp;";
   private static final String GT = "&gt;";
   private static final String LT = "&lt;";
+
+  private static final Pattern FENCED_LANGUAGE_BLOCK_PATTERN = Pattern.compile("(?m)^\\s*```[a-zA-Z0-9_+-]+\\s*$");
 
   public static @Nullable @Nls String generateDoc(PsiElement element) {
     if (element == null) return null;
@@ -100,7 +108,10 @@ public final class DartDocUtil {
       containingClassDescription = null;
     }
 
-    final String docText = getDocumentationText(namedComponent);
+    String docText = getDocumentationText(namedComponent);
+    if (docText == null && namedComponent.isConstructor() && dartClass != null) {
+      docText = getDocumentationText(dartClass);
+    }
     return generateDoc(element.getProject(), signatureHtml, true, docText, containingLibraryName, containingClassDescription, null, false);
   }
 
@@ -217,8 +228,14 @@ public final class DartDocUtil {
     builder.append("</code>\n");
     if (docText != null) {
       List<String> lines = StringUtil.split(docText, "\n", true, false);
-      docText = handleInlineCodeBlocks(String.join("\n", lines));
-      builder.append(convertMarkdownToHtml(docText));
+      String normalizedDoc = String.join("\n", lines);
+      if (FENCED_LANGUAGE_BLOCK_PATTERN.matcher(normalizedDoc).find()) {
+        String rendered = DocMarkdownToHtmlConverter.convert(project, normalizedDoc, DartLanguage.INSTANCE).trim();
+        builder.append(StringUtil.trimStart(rendered, "<hr />"));
+      }
+      else {
+        builder.append(convertMarkdownToHtml(handleInlineCodeBlocks(normalizedDoc)));
+      }
     }
     // done
     return builder.toString().trim();
@@ -567,5 +584,257 @@ public final class DartDocUtil {
     builder.append(DartPresentableUtil.RIGHT_ARROW);
     builder.append(' ');
     builder.append(returnType);
+  }
+
+  /**
+   * Returns the named-argument parameter identifier element when {@code offset} is on the colon or
+   * inside whitespace before a value expression (e.g. {@code A(a:)} or {@code A(a:   )}), or {@code null}
+   * when {@code offset} is already inside an argument value expression.
+   */
+  public static @Nullable PsiElement findNamedArgIdentifierAtCaret(@NotNull PsiFile psiFile, int offset) {
+    final PsiElement elementAtOffset = psiFile.findElementAt(offset);
+    final PsiElement prevElement = offset > 0 ? psiFile.findElementAt(offset - 1) : null;
+
+    DartNamedArgument namedArg = PsiTreeUtil.getParentOfType(elementAtOffset, DartNamedArgument.class, false);
+    if (namedArg == null && prevElement != null) {
+      namedArg = PsiTreeUtil.getParentOfType(prevElement, DartNamedArgument.class, false);
+    }
+    if (namedArg != null) {
+      final DartExpression paramRef = namedArg.getParameterReferenceExpression();
+      final DartExpression valueExpr = namedArg.getExpression();
+      final boolean hasRealValue = valueExpr != null && !(valueExpr instanceof PsiErrorElement) && valueExpr.getTextLength() > 0;
+      if (!hasRealValue || offset < valueExpr.getTextRange().getStartOffset()) {
+        return paramRef;
+      }
+      return findIncompleteColonNamedArg(psiFile, offset);
+    }
+
+    return findIncompleteColonNamedArg(psiFile, offset);
+  }
+
+  private static @Nullable PsiElement findIncompleteColonNamedArg(@NotNull PsiFile psiFile, int offset) {
+    final PsiElement elementAtOffset = psiFile.findElementAt(offset);
+    final PsiElement prevElement = offset > 0 ? psiFile.findElementAt(offset - 1) : null;
+
+    // Handle incomplete `A(a:   )` where GrammarKit did not wrap into DartNamedArgument.
+    final PsiElement anchor = prevElement != null ? prevElement : elementAtOffset;
+    if (anchor == null) return null;
+    if (PsiTreeUtil.getParentOfType(anchor, DartArgumentList.class, DartArguments.class) == null) return null;
+
+    PsiElement leaf = anchor;
+    if (elementAtOffset != null && offset > 0 && elementAtOffset.getTextRange().getStartOffset() == offset) {
+      leaf = prevElement;
+    }
+    while (leaf instanceof PsiWhiteSpace || leaf instanceof PsiErrorElement) {
+      leaf = PsiTreeUtil.prevLeaf(leaf, true);
+    }
+    if (leaf == null || leaf.getNode().getElementType() != DartTokenTypes.COLON) return null;
+
+    PsiElement beforeColon = PsiTreeUtil.prevLeaf(leaf, true);
+    while (beforeColon instanceof PsiWhiteSpace || beforeColon instanceof PsiErrorElement) {
+      beforeColon = PsiTreeUtil.prevLeaf(beforeColon, true);
+    }
+    if (beforeColon == null || beforeColon.getNode().getElementType() != DartTokenTypes.IDENTIFIER) return null;
+
+    final DartNamedArgument parentNamedArg = PsiTreeUtil.getParentOfType(beforeColon, DartNamedArgument.class, false);
+    if (parentNamedArg != null) {
+      final DartExpression paramRef = parentNamedArg.getParameterReferenceExpression();
+      if (paramRef != null && PsiTreeUtil.isAncestor(paramRef, beforeColon, false)) {
+        return paramRef;
+      }
+    }
+
+    final DartReferenceExpression parentRef = PsiTreeUtil.getParentOfType(beforeColon, DartReferenceExpression.class, false);
+    if (parentRef != null && PsiTreeUtil.getParentOfType(parentRef, DartArgumentList.class, false) != null) {
+      return parentRef;
+    }
+    return beforeColon;
+  }
+
+  /**
+   * Returns the enclosing named-argument parameter identifier whenever {@code offset} is past the {@code :}
+   * of a named argument (including whitespace and partially typed value expressions such as
+   * {@code A(a:)}, {@code A(a:   )}, or {@code A(a: my)}). Returns {@code null} before {@code :}.
+   */
+  public static @Nullable PsiElement findEnclosingNamedArgAfterColon(@NotNull PsiFile psiFile, int offset) {
+    final PsiElement incomplete = findIncompleteColonNamedArg(psiFile, offset);
+    if (incomplete != null && offset > incomplete.getTextRange().getEndOffset()) {
+      return incomplete;
+    }
+
+    final PsiElement elementAtOffset = psiFile.findElementAt(offset);
+    final PsiElement prevElement = offset > 0 ? psiFile.findElementAt(offset - 1) : null;
+
+    DartNamedArgument namedArg = PsiTreeUtil.getParentOfType(elementAtOffset, DartNamedArgument.class, false);
+    if (namedArg == null && prevElement != null) {
+      namedArg = PsiTreeUtil.getParentOfType(prevElement, DartNamedArgument.class, false);
+    }
+    if (namedArg != null) {
+      final com.intellij.lang.ASTNode colon = namedArg.getNode().findChildByType(DartTokenTypes.COLON);
+      if (colon != null && offset >= colon.getTextRange().getEndOffset()) {
+        return namedArg.getParameterReferenceExpression();
+      }
+      return null;
+    }
+
+    return null;
+  }
+
+  /**
+   * Returns {@code true} when rendered Quick Doc HTML contains a doc comment body rather than only a
+   * signature/type/declaration header.
+   */
+  public static boolean hasRenderedDocComment(@Nullable String html) {
+    if (html == null || html.isBlank()) return false;
+    final String trimmed = html.trim();
+
+    // Legacy DartDocUtil format starts with <code>...</code> and appends doc body afterwards.
+    if (trimmed.startsWith("<code>")) {
+      final int endCode = trimmed.indexOf("</code>");
+      return endCode >= 0 && !trimmed.substring(endCode + "</code>".length()).trim().isEmpty();
+    }
+
+    // LSP format puts signature in <div class='definition'>...</div> and body in <div class='content'>...</div>.
+    final int contentIdx = trimmed.indexOf("class='content'");
+    final int altContentIdx = contentIdx >= 0 ? contentIdx : trimmed.indexOf("class=\"content\"");
+    if (altContentIdx < 0) return false;
+    final int bodyStart = trimmed.indexOf('>', altContentIdx);
+    if (bodyStart < 0) return false;
+    String body = trimmed.substring(bodyStart + 1);
+    final int bodyEnd = body.lastIndexOf("</div>");
+    if (bodyEnd >= 0) {
+      body = body.substring(0, bodyEnd);
+    }
+    body = body.trim();
+    if (body.isEmpty()) return false;
+
+    final int hrIdx = body.indexOf("<hr");
+    if (hrIdx >= 0) {
+      final int hrEnd = body.indexOf('>', hrIdx);
+      return hrEnd >= 0 && !body.substring(hrEnd + 1).trim().isEmpty();
+    }
+
+    final String plain = StringUtil.stripHtml(body, true).trim();
+    if (plain.isEmpty()) return false;
+    for (String line : plain.split("\\R")) {
+      final String l = line.trim();
+      if (!l.isEmpty() && !l.startsWith("Type:") && !l.startsWith("Declared in ")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Returns an unresolved bare identifier expression in an argument list (e.g. {@code a} in {@code A(a)} before {@code :}).
+   */
+  public static @Nullable DartReferenceExpression findBareArgumentIdentifierAtCaret(@NotNull PsiFile psiFile, int offset) {
+    final PsiElement[] candidates = new PsiElement[]{
+      psiFile.findElementAt(offset),
+      offset > 0 ? psiFile.findElementAt(offset - 1) : null
+    };
+    for (PsiElement candidate : candidates) {
+      if (candidate == null) continue;
+      final DartReferenceExpression ref = PsiTreeUtil.getParentOfType(candidate, DartReferenceExpression.class, false);
+      if (ref != null && ref.getParent() instanceof DartArgumentList &&
+          ref.getFirstChild() == ref.getLastChild() && !ref.getText().isBlank()) {
+        return ref;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Resolves a named parameter {@code paramName} on the call or constructor invocation enclosing {@code argumentContext}.
+   */
+  public static @Nullable PsiElement resolveNamedParameterInCall(@NotNull PsiElement argumentContext, @NotNull String paramName) {
+    if (paramName.isEmpty()) return null;
+    final DartArguments arguments = PsiTreeUtil.getParentOfType(argumentContext, DartArguments.class, false);
+    if (arguments == null) return null;
+
+    DartComponent callable = null;
+    final PsiElement parent = arguments.getParent();
+    if (parent instanceof DartCallExpression callExpr && callExpr.getExpression() instanceof DartReference ref) {
+      callable = resolveCallableFromReference(ref, callExpr.getExpression().getText(), argumentContext.getContainingFile());
+    }
+    else if (parent instanceof DartNewExpression newExpr) {
+      final DartType type = newExpr.getType();
+      final DartReferenceExpression typeRef = type != null ? type.getReferenceExpression() : null;
+      if (typeRef != null) {
+        callable = resolveCallableFromReference(typeRef, typeRef.getText(), argumentContext.getContainingFile());
+      }
+    }
+
+    if (callable == null) return null;
+    final DartFormalParameterList parameterList = PsiTreeUtil.getChildOfType(callable, DartFormalParameterList.class);
+    final DartOptionalFormalParameters optionalParams =
+      parameterList == null ? null : parameterList.getOptionalFormalParameters();
+    if (optionalParams == null) return null;
+
+    for (DartDefaultFormalNamedParameter defaultParam : optionalParams.getDefaultFormalNamedParameterList()) {
+      final DartNormalFormalParameter normalParam = defaultParam.getNormalFormalParameter();
+      final DartFieldFormalParameter fieldFormal = normalParam.getFieldFormalParameter();
+      if (fieldFormal != null && paramName.equals(fieldFormal.getReferenceExpression().getText())) {
+        return fieldFormal;
+      }
+      final DartComponentName componentName = normalParam.findComponentName();
+      if (componentName != null && paramName.equals(componentName.getName())) {
+        return componentName;
+      }
+    }
+    return null;
+  }
+
+  private static @Nullable DartComponent resolveCallableFromReference(@NotNull DartReference ref,
+                                                                      @Nullable String fallbackText,
+                                                                      @Nullable PsiFile containingFile) {
+    final DartComponent targetComponent = findDartComponent(ref.resolve());
+    if (targetComponent instanceof DartClass dartClass) {
+      return findUnnamedConstructor(dartClass);
+    }
+    if (targetComponent != null) {
+      return targetComponent;
+    }
+    return findLocalCallableByText(containingFile, fallbackText);
+  }
+
+  private static @Nullable DartComponent findLocalCallableByText(@Nullable PsiFile psiFile, @Nullable String exprText) {
+    if (psiFile == null || exprText == null || exprText.isBlank()) return null;
+    final String trimmed = exprText.trim();
+    final int dotIdx = trimmed.indexOf('.');
+    if (dotIdx > 0 && dotIdx < trimmed.length() - 1) {
+      final String className = trimmed.substring(0, dotIdx);
+      final String ctorName = trimmed.substring(dotIdx + 1);
+      for (DartClass dartClass : PsiTreeUtil.findChildrenOfType(psiFile, DartClass.class)) {
+        if (className.equals(dartClass.getName())) {
+          final DartComponent namedCtor = dartClass.findNamedConstructor(ctorName);
+          if (namedCtor != null) return namedCtor;
+        }
+      }
+      return null;
+    }
+
+    for (DartClass dartClass : PsiTreeUtil.findChildrenOfType(psiFile, DartClass.class)) {
+      if (trimmed.equals(dartClass.getName())) {
+        return findUnnamedConstructor(dartClass);
+      }
+    }
+    for (DartFunctionDeclarationWithBodyOrNative fn : PsiTreeUtil.findChildrenOfType(psiFile, DartFunctionDeclarationWithBodyOrNative.class)) {
+      if (trimmed.equals(fn.getName())) {
+        return fn;
+      }
+    }
+    return null;
+  }
+
+  private static @Nullable DartComponent findUnnamedConstructor(@NotNull DartClass dartClass) {
+    final String className = dartClass.getName();
+    for (DartComponent ctor : dartClass.getConstructors()) {
+      final String ctorName = ctor.getName();
+      if ("new".equals(ctorName) || (className != null && className.equals(ctorName))) {
+        return ctor;
+      }
+    }
+    return null;
   }
 }

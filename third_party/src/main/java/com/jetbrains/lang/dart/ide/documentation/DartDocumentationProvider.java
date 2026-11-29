@@ -3,9 +3,11 @@ package com.jetbrains.lang.dart.ide.documentation;
 
 import com.intellij.lang.documentation.DocumentationProvider;
 import com.intellij.navigation.NavigationItem;
+import com.intellij.openapi.editor.Editor;
 import com.intellij.openapi.util.text.StringUtil;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.psi.PsiElement;
+import com.intellij.psi.PsiFile;
 import com.intellij.psi.PsiManager;
 import com.intellij.psi.util.PsiTreeUtil;
 import com.jetbrains.lang.dart.ide.completion.DartLookupObject;
@@ -13,6 +15,8 @@ import com.jetbrains.lang.dart.psi.DartClass;
 import com.jetbrains.lang.dart.psi.DartComponent;
 import com.jetbrains.lang.dart.psi.DartFactoryConstructorDeclaration;
 import com.jetbrains.lang.dart.psi.DartNamedConstructorDeclaration;
+import com.jetbrains.lang.dart.psi.DartReference;
+import com.jetbrains.lang.dart.psi.DartReferenceExpression;
 import com.jetbrains.lang.dart.util.DartResolveUtil;
 import com.jetbrains.lang.dart.util.DartUrlResolver;
 import org.jetbrains.annotations.Nls;
@@ -33,6 +37,30 @@ public final class DartDocumentationProvider implements DocumentationProvider {
   @Override
   public PsiElement getDocumentationElementForLookupItem(PsiManager psiManager, Object object, PsiElement element) {
     return object instanceof DartLookupObject ? ((DartLookupObject)object).findPsiElement() : null;
+  }
+
+  @Override
+  public @Nullable PsiElement getCustomDocumentationElement(@NotNull Editor editor,
+                                                            @NotNull PsiFile file,
+                                                            @Nullable PsiElement contextElement,
+                                                            int targetOffset) {
+    final PsiElement namedArgId = DartDocUtil.findNamedArgIdentifierAtCaret(file, targetOffset);
+    if (namedArgId != null) {
+      if (namedArgId instanceof DartReference ref) {
+        final PsiElement resolved = ref.resolve();
+        if (resolved != null) return resolved;
+      }
+      final PsiElement param = DartDocUtil.resolveNamedParameterInCall(namedArgId, namedArgId.getText().trim());
+      if (param != null) return param;
+    }
+
+    final DartReferenceExpression bareArg = DartDocUtil.findBareArgumentIdentifierAtCaret(file, targetOffset);
+    if (bareArg != null && bareArg.resolve() == null) {
+      final PsiElement param = DartDocUtil.resolveNamedParameterInCall(bareArg, bareArg.getText().trim());
+      if (param != null) return param;
+    }
+
+    return null;
   }
 
   @Override

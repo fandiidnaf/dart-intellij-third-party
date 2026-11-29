@@ -683,6 +683,7 @@ public final class DartAnalysisServerService implements Disposable {
     if (isDartSdkVersionSufficientForLspCompletion(sdkVersion)) {
       JsonObject completion = new JsonObject();
       JsonObject completionItem = new JsonObject();
+      completionItem.add("documentationFormat", createMarkupFormatArray());
       completionItem.addProperty("snippetSupport", true);
       completionItem.addProperty("labelDetailsSupport", true);
       completionItem.addProperty("deprecatedSupport", true);
@@ -690,6 +691,16 @@ public final class DartAnalysisServerService implements Disposable {
       completion.add("completionItem", completionItem);
       textDocument.add("completion", completion);
     }
+
+    JsonObject hover = new JsonObject();
+    hover.add("contentFormat", createMarkupFormatArray());
+    textDocument.add("hover", hover);
+
+    JsonObject signatureHelp = new JsonObject();
+    JsonObject signatureInformation = new JsonObject();
+    signatureInformation.add("documentationFormat", createMarkupFormatArray());
+    signatureHelp.add("signatureInformation", signatureInformation);
+    textDocument.add("signatureHelp", signatureHelp);
 
     if (supportsLspClosingLabels) {
       JsonObject experimental = lspCapabilities.has("experimental")
@@ -724,6 +735,13 @@ public final class DartAnalysisServerService implements Disposable {
     lspCapabilities.add("textDocument", textDocument);
 
     return lspCapabilities;
+  }
+
+  private static @NotNull JsonArray createMarkupFormatArray() {
+    JsonArray formats = new JsonArray();
+    formats.add("markdown");
+    formats.add("plaintext");
+    return formats;
   }
 
   public static boolean isDartSdkVersionSufficientForLspNavigation(@NotNull String sdkVersion) {

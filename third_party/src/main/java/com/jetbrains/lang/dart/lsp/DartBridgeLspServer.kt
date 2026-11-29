@@ -36,13 +36,16 @@ import org.dartlang.analysis.server.protocol.CompletionMode
 import org.dartlang.analysis.server.protocol.CompletionSuggestion
 import org.dartlang.analysis.server.protocol.CompletionSuggestionKind
 import org.dartlang.analysis.server.protocol.DartLspPosition
+import org.dartlang.analysis.server.protocol.ElementKind
 import org.dartlang.analysis.server.protocol.Location as DasLocation
 import org.eclipse.lsp4j.CompletionItem
+import org.eclipse.lsp4j.CompletionItemKind
 import org.eclipse.lsp4j.CompletionList
 import org.eclipse.lsp4j.CompletionOptions
 import org.eclipse.lsp4j.CompletionParams
 import org.eclipse.lsp4j.MarkupContent
 import org.eclipse.lsp4j.MarkupKind
+import org.eclipse.lsp4j.Position
 import org.eclipse.lsp4j.ApplyWorkspaceEditParams
 import org.eclipse.lsp4j.CallHierarchyIncomingCall
 import org.eclipse.lsp4j.CallHierarchyIncomingCallsParams
@@ -149,6 +152,7 @@ class DartBridgeLspServer(private val project: Project) : DartLanguageServer, Te
         private const val LSP_RESPONSE_KEY = "lspResponse"
         private const val JSONRPC_VERSION = "2.0"
         private const val NAMED_ARG_DATA_KEY = "__dartBridgeNamedArg"
+        private const val CTOR_DOC_DATA_KEY = "__dartBridgeCtorDoc"
         private const val NAMED_ARG_SUGGESTIONS_MAX_RESULTS = 500
         
         // We use a JSON handler with default lsp4j configuration to serialize/deserialize lsp4j objects.
@@ -156,8 +160,19 @@ class DartBridgeLspServer(private val project: Project) : DartLanguageServer, Te
         private val GSON: Gson = JSON_HANDLER.gson
     }
 
-    private data class NamedArgContext(val uri: String, val line: Int, val character: Int)
-    private data class CachedNamedArgSuggestions(
+    private data class CompletionPositionContext(val uri: String, val line: Int, val character: Int)
+    private data class ConstructorDocContext(
+        val position: CompletionPositionContext,
+        val classData: JsonElement?,
+        val classDoc: String?,
+    )
+    private data class HoverNamedArgInspection(
+        val effectiveParams: HoverParams,
+        val fallbackFile: VirtualFile?,
+        val fallbackOffset: Int,
+        val fallbackParamName: String?,
+    )
+    private data class CachedCompletionSuggestions(
         val filePath: String,
         val offset: Int,
         val modStamp: Long,
@@ -170,8 +185,8 @@ class DartBridgeLspServer(private val project: Project) : DartLanguageServer, Te
     )
 
     @Volatile
-    private var lastNamedArgSuggestionsCache: CachedNamedArgSuggestions? = null
-    private val namedArgResolveLock = Any()
+    private var lastSuggestionsCache: CachedCompletionSuggestions? = null
+    private val dasSuggestionsLock = Any()
 
     // Overridable in tests.
     internal var fetchCompletionSuggestions2: (VirtualFile, Int) -> List<CompletionSuggestion>? = { file, offset ->
@@ -500,7 +515,24 @@ class DartBridgeLspServer(private val project: Project) : DartLanguageServer, Te
     // --- TextDocumentService Implementation ---
 
     override fun hover(params: HoverParams): CompletableFuture<Hover> {
-        return forwardRequest("textDocument/hover", params, Hover::class.java)
+        val inspection = inspectHoverNamedArg(params)
+        return forwardRequest("textDocument/hover", inspection.effectiveParams, Hover::class.java).thenCompose { hover ->
+            if (hover != null && !isInvalidTypeHover(hover)) {
+                return@thenCompose CompletableFuture.completedFuture(hover)
+            }
+            val fallbackFile = inspection.fallbackFile
+            val fallbackParamName = inspection.fallbackParamName
+            if (fallbackFile == null || fallbackParamName.isNullOrBlank()) {
+                return@thenCompose CompletableFuture.completedFuture(hover)
+            }
+            CompletableFuture.supplyAsync({
+                runCatching {
+                    buildNamedArgHover(fallbackFile, inspection.fallbackOffset, fallbackParamName)
+                }.onFailure { e ->
+                    logger.info("Failed to resolve fallback hover for named argument $fallbackParamName: ${e.message}")
+                }.getOrNull() ?: hover
+            }, AppExecutorUtil.getAppExecutorService())
+        }
     }
 
     // Note: We advertise linkSupport: true in server.setClientCapabilities (see RequestUtilities.java)
@@ -522,8 +554,14 @@ class DartBridgeLspServer(private val project: Project) : DartLanguageServer, Te
     override fun completion(params: CompletionParams): CompletableFuture<Either<List<CompletionItem>, CompletionList>> {
         return forwardRequest("textDocument/completion", params, CompletionList::class.java).thenApply { list ->
             val completionList = list ?: CompletionList(false, emptyList())
-            if (completionList.itemDefaults?.data == null) {
-                tagNamedArgumentItems(completionList.items, params)
+            val items = completionList.items
+            if (!items.isNullOrEmpty()) {
+                for (item in items) {
+                    normalizeCompletionDocumentation(item)
+                }
+                if (completionList.itemDefaults?.data == null) {
+                    tagCustomDocItems(items, params)
+                }
             }
             Either.forRight<List<CompletionItem>, CompletionList>(completionList)
         }.exceptionally { e ->
@@ -533,11 +571,12 @@ class DartBridgeLspServer(private val project: Project) : DartLanguageServer, Te
     }
 
     override fun resolveCompletionItem(unresolved: CompletionItem): CompletableFuture<CompletionItem> {
-        val namedArgCtx = extractNamedArgContext(unresolved.data)
+        val namedArgCtx = extractPositionContext(unresolved.data, NAMED_ARG_DATA_KEY)
         if (namedArgCtx != null) {
             // Strip synthetic marker so it is never leaked or forwarded to DAS.
             unresolved.data = null
             if (unresolved.documentation != null) {
+                normalizeCompletionDocumentation(unresolved)
                 return CompletableFuture.completedFuture(unresolved)
             }
             return CompletableFuture.supplyAsync({
@@ -550,19 +589,48 @@ class DartBridgeLspServer(private val project: Project) : DartLanguageServer, Te
             }, AppExecutorUtil.getAppExecutorService())
         }
 
-        return forwardRequest("completionItem/resolve", unresolved, CompletionItem::class.java).thenApply { resolved ->
-            resolved ?: unresolved
+        val ctorDocCtx = extractConstructorDocContext(unresolved.data)
+        if (ctorDocCtx != null) {
+            // Strip synthetic marker so it is never leaked or forwarded to DAS.
+            unresolved.data = null
+            if (unresolved.documentation != null) {
+                normalizeCompletionDocumentation(unresolved)
+                return CompletableFuture.completedFuture(unresolved)
+            }
+            return resolveSyntheticConstructorDocumentation(unresolved, ctorDocCtx)
+        }
+
+        return forwardRequest("completionItem/resolve", unresolved, CompletionItem::class.java).thenCompose { resolved ->
+            val item = resolved ?: unresolved
+            if (item.documentation != null) {
+                normalizeCompletionDocumentation(item)
+                return@thenCompose CompletableFuture.completedFuture(item)
+            }
+            if (item.kind == CompletionItemKind.Constructor) {
+                return@thenCompose fallbackResolveConstructorClassDoc(item).thenApply { enriched ->
+                    normalizeCompletionDocumentation(enriched)
+                    enriched
+                }
+            }
+            CompletableFuture.completedFuture(item)
         }.exceptionally { e ->
             logger.info("completionItem/resolve failed: ${e.message}")
             unresolved
         }
     }
 
-    private fun tagNamedArgumentItems(items: List<CompletionItem>?, params: CompletionParams) {
-        if (items.isNullOrEmpty()) return
+    private fun tagCustomDocItems(items: List<CompletionItem>, params: CompletionParams) {
+        val classItemsByName = items
+            .filter { it.kind == CompletionItemKind.Class && !it.label.isNullOrBlank() }
+            .associateBy { it.label }
+
         for (item in items) {
             if (isNamedArgumentCandidate(item)) {
-                item.data = createNamedArgContextData(params)
+                item.data = createPositionContextData(NAMED_ARG_DATA_KEY, params)
+            } else if (isConstructorDocCandidate(item)) {
+                val className = item.label?.substringBefore('.')?.takeIf { it.isNotBlank() }
+                val siblingClass = className?.let { classItemsByName[it] }
+                item.data = createConstructorDocContextData(params, siblingClass)
             }
         }
     }
@@ -572,45 +640,69 @@ class DartBridgeLspServer(private val project: Project) : DartLanguageServer, Te
         return item.label?.trimEnd()?.endsWith(":") == true || item.filterText?.trimEnd()?.endsWith(":") == true
     }
 
-    private fun createNamedArgContextData(params: CompletionParams): JsonObject {
-        val ctxObj = JsonObject().apply {
-            addProperty("uri", params.textDocument.uri)
-            addProperty("line", params.position.line)
-            addProperty("character", params.position.character)
-        }
+    private fun isConstructorDocCandidate(item: CompletionItem): Boolean {
+        return item.kind == CompletionItemKind.Constructor && item.documentation == null && item.data == null
+    }
+
+    private fun createPositionContextObject(params: CompletionParams): JsonObject = JsonObject().apply {
+        addProperty("uri", params.textDocument.uri)
+        addProperty("line", params.position.line)
+        addProperty("character", params.position.character)
+    }
+
+    private fun createPositionContextData(key: String, params: CompletionParams): JsonObject {
         return JsonObject().apply {
-            add(NAMED_ARG_DATA_KEY, ctxObj)
+            add(key, createPositionContextObject(params))
         }
     }
 
-    private fun extractNamedArgContext(data: Any?): NamedArgContext? {
-        val jsonObj = when (data) {
-            is JsonObject -> data
-            is Map<*, *> -> runCatching { GSON.toJsonTree(data).asJsonObject }.getOrNull()
-            else -> null
-        } ?: return null
+    private fun createConstructorDocContextData(params: CompletionParams, siblingClass: CompletionItem?): JsonObject {
+        val ctxObj = createPositionContextObject(params)
+        siblingClass?.data?.let { data ->
+            val dataTree = data as? JsonElement ?: runCatching { GSON.toJsonTree(data) }.getOrNull()
+            if (dataTree != null && !dataTree.isJsonNull) {
+                ctxObj.add("classData", dataTree)
+            }
+        }
+        extractRawDocumentationText(siblingClass?.documentation)?.let { doc ->
+            ctxObj.addProperty("classDoc", doc)
+        }
+        return JsonObject().apply {
+            add(CTOR_DOC_DATA_KEY, ctxObj)
+        }
+    }
 
-        val ctxObj = jsonObj.getAsJsonObject(NAMED_ARG_DATA_KEY) ?: return null
+    private fun toJsonObject(data: Any?): JsonObject? = when (data) {
+        is JsonObject -> data
+        is Map<*, *> -> runCatching { GSON.toJsonTree(data).asJsonObject }.getOrNull()
+        else -> null
+    }
+
+    private fun extractPositionContext(data: Any?, key: String): CompletionPositionContext? {
+        val jsonObj = toJsonObject(data) ?: return null
+        val ctxObj = jsonObj.getAsJsonObject(key) ?: return null
+        return parsePositionContext(ctxObj)
+    }
+
+    private fun parsePositionContext(ctxObj: JsonObject): CompletionPositionContext? {
         val uri = ctxObj.get("uri")?.takeIf { it.isJsonPrimitive }?.asString ?: return null
         val line = ctxObj.get("line")?.takeIf { it.isJsonPrimitive }?.asInt ?: return null
         val character = ctxObj.get("character")?.takeIf { it.isJsonPrimitive }?.asInt ?: return null
-        return NamedArgContext(uri, line, character)
+        return CompletionPositionContext(uri, line, character)
     }
 
-    private fun enrichNamedArgumentDocumentation(item: CompletionItem, ctx: NamedArgContext) {
-        val vFile = getDartFileInfo(project, ctx.uri).findFile()
-            ?: VirtualFileManager.getInstance().findFileByUrl(ctx.uri)
-            ?: return
+    private fun extractConstructorDocContext(data: Any?): ConstructorDocContext? {
+        val jsonObj = toJsonObject(data) ?: return null
+        val ctxObj = jsonObj.getAsJsonObject(CTOR_DOC_DATA_KEY) ?: return null
+        val pos = parsePositionContext(ctxObj) ?: return null
+        val classData = ctxObj.get("classData")?.takeIf { !it.isJsonNull }
+        val classDoc = ctxObj.get("classDoc")?.takeIf { it.isJsonPrimitive }?.asString
+        return ConstructorDocContext(pos, classData, classDoc)
+    }
 
-        val (offset, modStamp) = runReadAction {
-            val document = FileDocumentManager.getInstance().getDocument(vFile) ?: return@runReadAction null
-            val resolvedOffset = getOffsetInDocument(document, DartLspPosition(ctx.line, ctx.character))
-                ?: document.textLength.coerceAtLeast(0)
-            resolvedOffset to document.modificationStamp
-        } ?: return
-
-        val suggestions = synchronized(namedArgResolveLock) {
-            val cached = lastNamedArgSuggestionsCache
+    private fun fetchSuggestions2Cached(vFile: VirtualFile, offset: Int, modStamp: Long): List<CompletionSuggestion>? {
+        return synchronized(dasSuggestionsLock) {
+            val cached = lastSuggestionsCache
             if (cached != null &&
                 cached.filePath == vFile.path &&
                 cached.offset == offset &&
@@ -629,12 +721,25 @@ class DartBridgeLspServer(private val project: Project) : DartLanguageServer, Te
                     fetched
                 }
                 if (!result.isNullOrEmpty()) {
-                    lastNamedArgSuggestionsCache = CachedNamedArgSuggestions(vFile.path, offset, modStamp, result)
+                    lastSuggestionsCache = CachedCompletionSuggestions(vFile.path, offset, modStamp, result)
                 }
                 result
             }
         }
+    }
 
+    private fun resolveFileOffsetAndModStamp(uri: String, line: Int, character: Int): Triple<VirtualFile, Int, Long>? {
+        val vFile = resolveVirtualFile(uri) ?: return null
+        return runReadAction {
+            val document = FileDocumentManager.getInstance().getDocument(vFile) ?: return@runReadAction null
+            val resolvedOffset = getOffsetInDocument(document, DartLspPosition(line, character))
+                ?: document.textLength.coerceAtLeast(0)
+            Triple(vFile, resolvedOffset, document.modificationStamp)
+        }
+    }
+
+    private fun enrichNamedArgumentDocumentation(item: CompletionItem, ctx: CompletionPositionContext) {
+        val (vFile, offset, modStamp) = resolveFileOffsetAndModStamp(ctx.uri, ctx.line, ctx.character) ?: return
         val targetName = (item.filterText ?: item.label)
             ?.trimEnd()
             ?.removeSuffix(":")
@@ -642,18 +747,276 @@ class DartBridgeLspServer(private val project: Project) : DartLanguageServer, Te
             .orEmpty()
         if (targetName.isEmpty()) return
 
-        val suggestion = suggestions?.firstOrNull { s ->
-            CompletionSuggestionKind.NAMED_ARGUMENT == s.kind &&
-                (s.parameterName == targetName ||
-                    s.completion?.trimEnd()?.removeSuffix(":")?.trim() == targetName)
-        }
-
+        val suggestions = fetchSuggestions2Cached(vFile, offset, modStamp)
+        val suggestion = findNamedArgSuggestion(suggestions, targetName)
         val psiDetails = suggestion?.element?.location?.let { location ->
             runReadAction { resolvePsiNamedArgDetails(location, suggestion.relevance) }
         }
 
-        val markdown = buildNamedArgMarkdown(item, suggestion, targetName, psiDetails) ?: return
+        val markdown = buildNamedArgMarkdown(item.detail, suggestion, targetName, psiDetails) ?: return
         item.documentation = Either.forRight(MarkupContent(MarkupKind.MARKDOWN, markdown))
+    }
+
+    private fun findNamedArgSuggestion(
+        suggestions: List<CompletionSuggestion>?,
+        targetName: String,
+    ): CompletionSuggestion? = suggestions?.firstOrNull { s ->
+        CompletionSuggestionKind.NAMED_ARGUMENT == s.kind &&
+            (s.parameterName == targetName ||
+                s.completion?.trimEnd()?.removeSuffix(":")?.trim() == targetName)
+    }
+
+    private fun resolveSyntheticConstructorDocumentation(
+        item: CompletionItem,
+        ctx: ConstructorDocContext,
+    ): CompletableFuture<CompletionItem> {
+        return CompletableFuture.supplyAsync({
+            runCatching {
+                resolveLocalOrDasConstructorDoc(item, ctx.position)
+            }.onFailure { e ->
+                logger.info("Failed to resolve constructor documentation for ${item.label}: ${e.message}")
+            }.getOrNull()
+        }, AppExecutorUtil.getAppExecutorService()).thenCompose { docText ->
+            if (!docText.isNullOrBlank()) {
+                item.documentation = Either.forRight(MarkupContent(MarkupKind.MARKDOWN, docText))
+                normalizeCompletionDocumentation(item)
+                return@thenCompose CompletableFuture.completedFuture(item)
+            }
+            if (!ctx.classDoc.isNullOrBlank()) {
+                item.documentation = Either.forRight(MarkupContent(MarkupKind.MARKDOWN, ctx.classDoc))
+                normalizeCompletionDocumentation(item)
+                return@thenCompose CompletableFuture.completedFuture(item)
+            }
+            val classData = ctx.classData ?: return@thenCompose CompletableFuture.completedFuture(item)
+            val className = item.label?.substringBefore('.')?.takeIf { it.isNotBlank() }
+                ?: return@thenCompose CompletableFuture.completedFuture(item)
+            val classItem = CompletionItem(className).apply {
+                kind = CompletionItemKind.Class
+                data = classData
+            }
+            forwardRequest("completionItem/resolve", classItem, CompletionItem::class.java).thenApply { resolvedClass ->
+                val resolvedDoc = extractRawDocumentationText(resolvedClass?.documentation)
+                if (!resolvedDoc.isNullOrBlank()) {
+                    item.documentation = Either.forRight(MarkupContent(MarkupKind.MARKDOWN, resolvedDoc))
+                    normalizeCompletionDocumentation(item)
+                }
+                item
+            }.exceptionally { item }
+        }
+    }
+
+    private fun fallbackResolveConstructorClassDoc(item: CompletionItem): CompletableFuture<CompletionItem> {
+        val dataObj = toJsonObject(item.data)
+        val ref = dataObj?.get("ref")?.takeIf { it.isJsonPrimitive }?.asString
+        val parts = ref?.split(';')
+        if (dataObj != null && parts != null && parts.size >= 3) {
+            val className = parts[1].takeIf { it.isNotBlank() } ?: item.label?.substringBefore('.')
+            if (!className.isNullOrBlank()) {
+                val classData = dataObj.deepCopy().apply {
+                    addProperty("ref", "${parts[0]};${parts[1]}")
+                }
+                val classItem = CompletionItem(className).apply {
+                    kind = CompletionItemKind.Class
+                    data = classData
+                }
+                return forwardRequest("completionItem/resolve", classItem, CompletionItem::class.java).thenApply { resolvedClass ->
+                    val resolvedDoc = extractRawDocumentationText(resolvedClass?.documentation)
+                    if (!resolvedDoc.isNullOrBlank()) {
+                        item.documentation = Either.forRight(MarkupContent(MarkupKind.MARKDOWN, resolvedDoc))
+                    }
+                    item
+                }.exceptionally { item }
+            }
+        }
+        return CompletableFuture.completedFuture(item)
+    }
+
+    private fun resolveLocalOrDasConstructorDoc(item: CompletionItem, ctx: CompletionPositionContext): String? {
+        val label = item.label?.trim().orEmpty()
+        if (label.isEmpty()) return null
+        val className = label.substringBefore('.')
+        val ctorName = if (label.contains('.')) label.substringAfter('.') else ""
+
+        val fileState = resolveFileOffsetAndModStamp(ctx.uri, ctx.line, ctx.character)
+        if (fileState != null) {
+            val (vFile, offset, modStamp) = fileState
+            val suggestions = fetchSuggestions2Cached(vFile, offset, modStamp)
+            if (!suggestions.isNullOrEmpty()) {
+                val ctorSuggestion = suggestions.firstOrNull { s ->
+                    s.element?.kind == ElementKind.CONSTRUCTOR &&
+                        (s.completion == label || s.element?.name == label || (ctorName.isNotEmpty() && s.element?.name == ctorName))
+                }
+                val ctorDoc = ctorSuggestion?.docComplete?.takeIf { it.isNotBlank() }
+                    ?: ctorSuggestion?.docSummary?.takeIf { it.isNotBlank() }
+                    ?: ctorSuggestion?.element?.location?.let { loc ->
+                        runReadAction { resolveComponentOrClassDocAtLocation(loc, fallbackToEnclosingClass = true) }
+                    }
+                if (!ctorDoc.isNullOrBlank()) return ctorDoc
+
+                val classSuggestion = suggestions.firstOrNull { s ->
+                    (s.element?.kind == ElementKind.CLASS || s.element?.kind == ElementKind.CLASS_TYPE_ALIAS) &&
+                        (s.completion == className || s.element?.name == className)
+                }
+                val classDoc = classSuggestion?.docComplete?.takeIf { it.isNotBlank() }
+                    ?: classSuggestion?.docSummary?.takeIf { it.isNotBlank() }
+                    ?: classSuggestion?.element?.location?.let { loc ->
+                        runReadAction { resolveComponentOrClassDocAtLocation(loc, fallbackToEnclosingClass = false) }
+                    }
+                if (!classDoc.isNullOrBlank()) return classDoc
+            }
+
+            val localPsiDoc = runReadAction {
+                val psiFile = PsiManager.getInstance(project).findFile(vFile) ?: return@runReadAction null
+                val dartClass = PsiTreeUtil.findChildrenOfType(psiFile, DartClass::class.java)
+                    .firstOrNull { it.name == className } ?: return@runReadAction null
+                val ctor = dartClass.constructors.firstOrNull { c ->
+                    if (ctorName.isEmpty()) c.name == className || c.name == "new"
+                    else c.name == ctorName
+                }
+                ctor?.let { DartDocUtil.getDocumentationText(it) }?.takeIf { it.isNotBlank() }
+                    ?: DartDocUtil.getDocumentationText(dartClass)?.takeIf { it.isNotBlank() }
+            }
+            if (!localPsiDoc.isNullOrBlank()) return localPsiDoc
+        }
+
+        return null
+    }
+
+    private fun resolveComponentOrClassDocAtLocation(
+        location: DasLocation,
+        fallbackToEnclosingClass: Boolean,
+    ): String? {
+        val filePathOrUri = location.file ?: return null
+        val targetFile = resolveVirtualFile(filePathOrUri) ?: return null
+        val psiFile = PsiManager.getInstance(project).findFile(targetFile) ?: return null
+        val convertedOffset = das.getConvertedOffset(targetFile, location.offset)
+        val elementAtOffset = psiFile.findElementAt(convertedOffset)
+        val component = DartDocUtil.findDartComponent(elementAtOffset)
+        val directDoc = component?.let { DartDocUtil.getDocumentationText(it) }?.takeIf { it.isNotBlank() }
+        if (directDoc != null || !fallbackToEnclosingClass) return directDoc
+        val enclosingClass = PsiTreeUtil.getParentOfType(component ?: elementAtOffset, DartClass::class.java, false)
+        return enclosingClass?.let { DartDocUtil.getDocumentationText(it) }?.takeIf { it.isNotBlank() }
+    }
+
+    private fun extractRawDocumentationText(documentation: Either<String, MarkupContent>?): String? {
+        if (documentation == null) return null
+        val raw = if (documentation.isLeft) documentation.left else documentation.right?.value
+        return raw?.takeIf { it.isNotBlank() }
+    }
+
+    private fun normalizeCompletionDocumentation(item: CompletionItem) {
+        val rawDoc = extractRawDocumentationText(item.documentation) ?: return
+        val trimmed = rawDoc.trimStart()
+        val markdown = if (trimmed.startsWith("```")) {
+            rawDoc
+        } else {
+            val signature = buildCompletionItemSignature(item)
+            if (signature != null) {
+                "```dart\n$signature\n```\n\n---\n$trimmed"
+            } else {
+                rawDoc
+            }
+        }
+        item.documentation = Either.forRight(MarkupContent(MarkupKind.MARKDOWN, markdown))
+    }
+
+    private fun buildCompletionItemSignature(item: CompletionItem): String? {
+        val label = item.label?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val detail = item.detail?.trim()?.takeIf { it.isNotEmpty() }
+        return when (item.kind) {
+            CompletionItemKind.Class -> "class $label"
+            CompletionItemKind.Enum -> "enum $label"
+            CompletionItemKind.Constructor -> when {
+                detail == null -> "$label()"
+                detail.startsWith("(") -> "$label$detail"
+                else -> detail
+            }
+            CompletionItemKind.Function, CompletionItemKind.Method -> when {
+                detail == null -> null
+                detail.startsWith("(") -> "$label$detail"
+                else -> detail
+            }
+            CompletionItemKind.Field, CompletionItemKind.Property,
+            CompletionItemKind.Variable, CompletionItemKind.Constant -> when {
+                detail == null -> null
+                detail.startsWith("package:") || detail.startsWith("dart:") || detail.startsWith("file:") -> null
+                detail.contains(label) -> detail
+                else -> "$detail $label"
+            }
+            else -> null
+        }
+    }
+
+    private fun inspectHoverNamedArg(params: HoverParams): HoverNamedArgInspection {
+        val uri = params.textDocument?.uri
+            ?: return HoverNamedArgInspection(params, null, -1, null)
+        val position = params.position
+            ?: return HoverNamedArgInspection(params, null, -1, null)
+        val vFile = resolveVirtualFile(uri)
+            ?: return HoverNamedArgInspection(params, null, -1, null)
+
+        return runReadAction {
+            val document = FileDocumentManager.getInstance().getDocument(vFile)
+                ?: return@runReadAction HoverNamedArgInspection(params, null, -1, null)
+            val psiFile = PsiManager.getInstance(project).findFile(vFile)
+                ?: return@runReadAction HoverNamedArgInspection(params, null, -1, null)
+            val offset = getOffsetInDocument(document, DartLspPosition(position.line, position.character))
+                ?: return@runReadAction HoverNamedArgInspection(params, null, -1, null)
+
+            val namedParamExpr = DartDocUtil.findNamedArgIdentifierAtCaret(psiFile, offset)
+            if (namedParamExpr != null) {
+                val startOffset = namedParamExpr.textRange.startOffset
+                val line = document.getLineNumber(startOffset)
+                val character = startOffset - document.getLineStartOffset(line)
+                val redirectedParams = HoverParams(params.textDocument, Position(line, character))
+                return@runReadAction HoverNamedArgInspection(
+                    effectiveParams = redirectedParams,
+                    fallbackFile = vFile,
+                    fallbackOffset = namedParamExpr.textRange.endOffset,
+                    fallbackParamName = namedParamExpr.text.trim(),
+                )
+            }
+
+            val bareArgRef = DartDocUtil.findBareArgumentIdentifierAtCaret(psiFile, offset)
+            if (bareArgRef != null) {
+                return@runReadAction HoverNamedArgInspection(
+                    effectiveParams = params,
+                    fallbackFile = vFile,
+                    fallbackOffset = bareArgRef.textRange.endOffset,
+                    fallbackParamName = bareArgRef.text.trim(),
+                )
+            }
+
+            HoverNamedArgInspection(params, null, -1, null)
+        }
+    }
+
+    private fun isInvalidTypeHover(hover: Hover): Boolean {
+        val contents = hover.contents ?: return true
+        val text = if (contents.isRight) {
+            contents.right?.value
+        } else {
+            contents.left?.joinToString("\n") { either ->
+                if (either.isLeft) either.left else either.right?.value.orEmpty()
+            }
+        }?.trim() ?: return true
+
+        if (text.isEmpty()) return true
+        val normalized = text.removePrefix("Type:").trim().trim('`').trim()
+        return normalized == "InvalidType"
+    }
+
+    private fun buildNamedArgHover(vFile: VirtualFile, offset: Int, targetName: String): Hover? {
+        val modStamp = runReadAction {
+            FileDocumentManager.getInstance().getDocument(vFile)?.modificationStamp
+        } ?: return null
+        val suggestions = fetchSuggestions2Cached(vFile, offset, modStamp)
+        val suggestion = findNamedArgSuggestion(suggestions, targetName) ?: return null
+        val psiDetails = suggestion.element?.location?.let { location ->
+            runReadAction { resolvePsiNamedArgDetails(location, suggestion.relevance) }
+        }
+        val markdown = buildNamedArgMarkdown(null, suggestion, targetName, psiDetails) ?: return null
+        return Hover(MarkupContent(MarkupKind.MARKDOWN, markdown))
     }
 
     private fun resolvePsiNamedArgDetails(location: DasLocation, relevance: Int): PsiNamedArgDetails? {
@@ -692,7 +1055,7 @@ class DartBridgeLspServer(private val project: Project) : DartLanguageServer, Te
     }
 
     private fun buildNamedArgMarkdown(
-        item: CompletionItem,
+        itemDetail: String?,
         suggestion: CompletionSuggestion?,
         targetName: String,
         psiDetails: PsiNamedArgDetails?,
@@ -700,7 +1063,7 @@ class DartBridgeLspServer(private val project: Project) : DartLanguageServer, Te
         val paramName = suggestion?.parameterName?.takeIf { it.isNotBlank() } ?: targetName
         val typeStr = suggestion?.parameterType?.takeIf { it.isNotBlank() }
             ?: suggestion?.element?.returnType?.takeIf { it.isNotBlank() }
-            ?: item.detail?.takeIf { it.isNotBlank() }
+            ?: itemDetail?.takeIf { it.isNotBlank() }
         val docText = suggestion?.docComplete?.takeIf { it.isNotBlank() }
             ?: suggestion?.docSummary?.takeIf { it.isNotBlank() }
             ?: psiDetails?.docText?.takeIf { it.isNotBlank() }
