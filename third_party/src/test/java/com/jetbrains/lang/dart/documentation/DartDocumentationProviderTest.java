@@ -180,4 +180,47 @@ public class DartDocumentationProviderTest extends DartCodeInsightFixtureTestCas
     assertTrue("Expected doc to contain field documentation", doc.contains("this is a doc"));
     assertTrue("Expected doc to contain containing class info", doc.contains("Containing class:</b> A"));
   }
+
+  public void testCustomDocumentationElementNamedArgColonWhitespaceAndBareArg() {
+    final String code = """
+      class A {
+        /// this is a doc
+        final String a;
+        new({required this.a});
+      }
+
+      void main() {
+        final myVar = 'x';
+        A(a:      );
+        A(a:);
+        A(a);
+        A(a: myVar);
+      }""";
+    final PsiFile psiFile = myFixture.addFileToProject("main.dart", code);
+    myFixture.configureFromExistingVirtualFile(psiFile.getVirtualFile());
+
+    // 1. Whitespace after ':' (`A(a:      |)`)
+    final int wsOffset = code.indexOf("A(a:      );") + "A(a:      ".length();
+    final PsiElement wsTarget = myProvider.getCustomDocumentationElement(myFixture.getEditor(), psiFile, psiFile.findElementAt(wsOffset), wsOffset);
+    assertNotNull("Expected resolved parameter element in whitespace after ':'", wsTarget);
+    final String wsDoc = myProvider.generateDoc(wsTarget, null);
+    assertNotNull(wsDoc);
+    assertTrue("Expected doc in whitespace after ':', got: " + wsDoc, wsDoc.contains("this is a doc"));
+
+    // 2. Right after ':' (`A(a:|)`)
+    final int colonOffset = code.indexOf("A(a:);") + "A(a:".length();
+    final PsiElement colonTarget = myProvider.getCustomDocumentationElement(myFixture.getEditor(), psiFile, psiFile.findElementAt(colonOffset), colonOffset);
+    assertNotNull("Expected resolved parameter element right after ':'", colonTarget);
+    assertTrue(myProvider.generateDoc(colonTarget, null).contains("this is a doc"));
+
+    // 3. Before ':' (`A(a|)`)
+    final int bareOffset = code.indexOf("A(a);") + "A(a".length();
+    final PsiElement bareTarget = myProvider.getCustomDocumentationElement(myFixture.getEditor(), psiFile, psiFile.findElementAt(bareOffset), bareOffset);
+    assertNotNull("Expected resolved parameter element before ':'", bareTarget);
+    assertTrue(myProvider.generateDoc(bareTarget, null).contains("this is a doc"));
+
+    // 4. Inside value expression (`A(a: myVar)`): must NOT override myVar.
+    final int valueOffset = code.indexOf("A(a: myVar);") + "A(a: my".length();
+    assertNull(myProvider.getCustomDocumentationElement(myFixture.getEditor(), psiFile, psiFile.findElementAt(valueOffset), valueOffset));
+  }
 }

@@ -448,4 +448,78 @@ public class DartDocUtilTest extends DartCodeInsightFixtureTestCase {
              /// *   blue
              <caret>foo(){}""");
   }
+
+  public void testConstructorFallsBackToClassDoc() {
+    final String code = """
+      /// Class A documentation
+      class A {
+        final String a;
+        <caret>new({required this.a});
+      }""";
+    final int caretOffset = code.indexOf("<caret>");
+    final String realContents = code.substring(0, caretOffset) + code.substring(caretOffset + "<caret>".length());
+    final PsiFile psiFile = myFixture.addFileToProject("test.dart", realContents);
+    final DartComponent ctor = PsiTreeUtil.getParentOfType(psiFile.findElementAt(caretOffset), DartComponent.class);
+    assertNotNull(ctor);
+    final String doc = DartDocUtil.generateDoc(ctor);
+    assertNotNull(doc);
+    assertTrue("Expected constructor doc to fall back to class doc: " + doc, doc.contains("Class A documentation"));
+  }
+
+  public void testFencedDartCodeBlockRendersHighlightedHtml() {
+    final String code = """
+      /// something
+      /// ```dart
+      /// void main() {
+      ///   print("func");
+      /// }
+      /// ```
+      class <caret>A {}""";
+    final int caretOffset = code.indexOf("<caret>");
+    final String realContents = code.substring(0, caretOffset) + code.substring(caretOffset + "<caret>".length());
+    final PsiFile psiFile = myFixture.addFileToProject("test.dart", realContents);
+    final DartComponent cls = PsiTreeUtil.getParentOfType(psiFile.findElementAt(caretOffset), DartComponent.class);
+    assertNotNull(cls);
+    final String doc = DartDocUtil.generateDoc(cls);
+    assertNotNull(doc);
+    assertTrue("Expected doc text: " + doc, doc.contains("something"));
+    assertFalse("Raw markdown fence should be rendered, got: " + doc, doc.contains("```dart"));
+    assertTrue("Expected rendered code content: " + doc, doc.contains("main") && doc.contains("func"));
+  }
+
+  public void testFindEnclosingNamedArgAfterColon() {
+    final String code = """
+      class B { final int b; B({this.b = 0}); }
+      class A { final B? a; new({this.a}); }
+      void main() {
+        final myVar = null;
+        A(a:);
+        A(a:   );
+        A(a: myVar);
+        A(a: B(b:   ));
+        A(a);
+        A(a: 1, );
+      }""";
+    final PsiFile psiFile = myFixture.addFileToProject("named_arg_caret.dart", code);
+
+    assertEquals("a", DartDocUtil.findEnclosingNamedArgAfterColon(psiFile, code.indexOf("A(a:);") + "A(a:".length()).getText());
+    assertEquals("a", DartDocUtil.findEnclosingNamedArgAfterColon(psiFile, code.indexOf("A(a:   );") + "A(a:   ".length()).getText());
+    assertEquals("a", DartDocUtil.findEnclosingNamedArgAfterColon(psiFile, code.indexOf("A(a: myVar);") + "A(a: my".length()).getText());
+    assertEquals("b", DartDocUtil.findEnclosingNamedArgAfterColon(psiFile, code.indexOf("B(b:   ));") + "B(b:   ".length()).getText());
+
+    assertNull(DartDocUtil.findEnclosingNamedArgAfterColon(psiFile, code.indexOf("A(a);") + "A(a".length()));
+    assertNull(DartDocUtil.findEnclosingNamedArgAfterColon(psiFile, code.indexOf("A(a:);") + "A(a".length()));
+    assertNull(DartDocUtil.findEnclosingNamedArgAfterColon(psiFile, code.indexOf("A(a: 1, );") + "A(a: 1, ".length()));
+  }
+
+  public void testHasRenderedDocComment() {
+    assertFalse(DartDocUtil.hasRenderedDocComment(null));
+    assertFalse(DartDocUtil.hasRenderedDocComment("<code><b>main.dart</b><br>{required String a}<br><br></code>"));
+    assertTrue(DartDocUtil.hasRenderedDocComment("<code><b>main.dart</b><br>{required String a}<br><br></code>\n<p>this is a doc</p>"));
+
+    assertFalse(DartDocUtil.hasRenderedDocComment(
+      "<div class='definition'><pre>String a</pre></div><div class='content'><p>Type: <code>String</code></p><p>Declared in <code>A</code>.</p></div>"));
+    assertTrue(DartDocUtil.hasRenderedDocComment(
+      "<div class='definition'><pre>String a</pre></div><div class='content'><p>Type: <code>String</code></p><p>Declared in <code>A</code>.</p><hr /><p>this is a doc</p></div>"));
+  }
 }

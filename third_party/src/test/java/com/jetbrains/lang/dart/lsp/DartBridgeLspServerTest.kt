@@ -1178,6 +1178,15 @@ class DartBridgeLspServerTest : DartCodeInsightFixtureTestCase() {
         assertTrue(completionItem.get("labelDetailsSupport").asBoolean)
         assertTrue(completionItem.get("deprecatedSupport").asBoolean)
         assertTrue(completionItem.get("insertReplaceSupport").asBoolean)
+        val docFormats = completionItem.getAsJsonArray("documentationFormat")?.map { it.asString }
+        assertEquals(listOf("markdown", "plaintext"), docFormats)
+        val hoverFormats = textDocumentSufficient.getAsJsonObject("hover")?.getAsJsonArray("contentFormat")?.map { it.asString }
+        assertEquals(listOf("markdown", "plaintext"), hoverFormats)
+        val sigFormats = textDocumentSufficient.getAsJsonObject("signatureHelp")
+            ?.getAsJsonObject("signatureInformation")
+            ?.getAsJsonArray("documentationFormat")
+            ?.map { it.asString }
+        assertEquals(listOf("markdown", "plaintext"), sigFormats)
         assertTrue(DartAnalysisServerService.isDartSdkVersionSufficientForLspCompletion("3.14.0-226.0.dev"))
         assertTrue(DartAnalysisServerService.isDartSdkVersionSufficientForLspCompletion("3.15.0"))
     }
@@ -3019,6 +3028,197 @@ class DartBridgeLspServerTest : DartCodeInsightFixtureTestCase() {
         assertNotNull(resolved.documentation)
         val markdown = resolved.documentation.right.value
         assertTrue("Expected fallback type signature, got: $markdown", markdown.contains("{String a}"))
+    }
+
+    fun testCompletionResolveClassDocNormalizesMarkdownAndSignature() {
+        val item = CompletionItem("A").apply {
+            kind = CompletionItemKind.Class
+        }
+        val future = bridgeServer.resolveCompletionItem(item)
+        val responseJson = """
+            {
+              "id": "123",
+              "result": {
+                "lspResponse": {
+                  "jsonrpc": "2.0",
+                  "id": "123",
+                  "result": {
+                    "label": "A",
+                    "kind": 7,
+                    "documentation": "something\n```dart\nvoid main() {\n  print(\"func\");\n}\n```"
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        capturedListener.onResponse(responseJson)
+
+        val resolved = future.get(5, TimeUnit.SECONDS)
+        assertNotNull("Expected documentation", resolved.documentation)
+        assertTrue("Expected MarkupContent (Right)", resolved.documentation.isRight)
+        val content = resolved.documentation.right
+        assertEquals("markdown", content.kind)
+        assertTrue("Expected class signature header, got: ${content.value}", content.value.startsWith("```dart\nclass A\n```"))
+        assertTrue("Expected doc body & code fence, got: ${content.value}", content.value.contains("something\n```dart\nvoid main()"))
+    }
+
+    fun testCompletionTagsConstructorAndFallsBackToClassDoc() {
+        val code = """
+            /// something
+            /// ```dart
+            /// void main() {
+            ///   print("func");
+            /// }
+            /// ```
+            class A {
+              final String a;
+              new({required this.a});
+            }
+
+            void main() {
+              A
+            }
+        """.trimIndent()
+        val psiFile = myFixture.addFileToProject("ctor_doc.dart", code)
+        myFixture.configureFromExistingVirtualFile(psiFile.virtualFile)
+
+        val offset = code.indexOf("\n  A\n") + 4
+        val line = code.substring(0, offset).count { it == '\n' }
+        val character = offset - (code.substring(0, offset).lastIndexOf('\n') + 1)
+
+        val params = CompletionParams().apply {
+            textDocument = TextDocumentIdentifier(psiFile.virtualFile.url)
+            position = Position(line, character)
+        }
+        val future = bridgeServer.completion(params)
+        val responseJson = """
+            {
+              "id": "123",
+              "result": {
+                "lspResponse": {
+                  "jsonrpc": "2.0",
+                  "id": "123",
+                  "result": {
+                    "isIncomplete": false,
+                    "items": [
+                      {
+                        "label": "A",
+                        "kind": 4,
+                        "detail": "({required String a}) → A"
+                      },
+                      {
+                        "label": "A",
+                        "kind": 7,
+                        "data": {"ref": "${psiFile.virtualFile.url};A"}
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        capturedListener.onResponse(responseJson)
+
+        val items = future.get(5, TimeUnit.SECONDS).right.items
+        assertEquals(2, items.size)
+        val ctorItem = items[0]
+        assertNotNull("Constructor without data/doc should be tagged", ctorItem.data)
+
+        bridgeServer.fetchCompletionSuggestions2 = { _, _ -> emptyList() }
+        val resolved = bridgeServer.resolveCompletionItem(ctorItem).get(5, TimeUnit.SECONDS)
+        assertNull("Synthetic marker must be stripped", resolved.data)
+        assertNotNull("Expected fallback class documentation on constructor", resolved.documentation)
+        assertTrue(resolved.documentation.isRight)
+        val markdown = resolved.documentation.right.value
+        assertTrue("Expected constructor signature, got: $markdown", markdown.startsWith("```dart\nA({required String a}) → A\n```"))
+        assertTrue("Expected class doc fallback, got: $markdown", markdown.contains("something") && markdown.contains("print(\"func\")"))
+    }
+
+    fun testHoverNamedArgumentPersistsAcrossColonWhitespaceAndBeforeColon() {
+        val code = """
+            class A {
+              /// this is a doc
+              final String a;
+              new({required this.a});
+            }
+
+            void main() {
+              final myVar = 'x';
+              A(a:      );
+              A(a:);
+              A(a);
+              A(a: myVar);
+            }
+        """.trimIndent()
+        val psiFile = myFixture.addFileToProject("hover_named_arg.dart", code)
+        myFixture.configureFromExistingVirtualFile(psiFile.virtualFile)
+        val uri = psiFile.virtualFile.url
+
+        fun positionAt(offset: Int): Position {
+            val line = code.substring(0, offset).count { it == '\n' }
+            val ch = offset - (code.substring(0, offset).lastIndexOf('\n') + 1)
+            return Position(line, ch)
+        }
+
+        // 1. Caret in whitespace after ':' (`A(a:      |)`) redirects hover position to `a`.
+        val wsOffset = code.indexOf("A(a:      );") + "A(a:      ".length
+        val expectedParamPos = positionAt(code.indexOf("A(a:      );") + "A(".length)
+        capturedRequests.clear()
+        val wsFuture = bridgeServer.hover(HoverParams(TextDocumentIdentifier(uri), positionAt(wsOffset)))
+        val wsReq = capturedRequests.last().getAsJsonObject("params").getAsJsonObject("lspMessage").getAsJsonObject("params").getAsJsonObject("position")
+        assertEquals(expectedParamPos.line, wsReq.get("line").asInt)
+        assertEquals(expectedParamPos.character, wsReq.get("character").asInt)
+        capturedListener.onResponse(
+            """{"id":"123","result":{"lspResponse":{"jsonrpc":"2.0","id":"123","result":{"contents":{"kind":"markdown","value":"{required String a}\n\nthis is a doc"}}}}}"""
+        )
+        assertTrue(wsFuture.get(5, TimeUnit.SECONDS).contents.right.value.contains("this is a doc"))
+
+        // 2. Caret right after ':' (`A(a:|)`) also redirects hover position to `a`.
+        val colonOffset = code.indexOf("A(a:);") + "A(a:".length
+        val expectedColonParamPos = positionAt(code.indexOf("A(a:);") + "A(".length)
+        capturedRequests.clear()
+        val colonFuture = bridgeServer.hover(HoverParams(TextDocumentIdentifier(uri), positionAt(colonOffset)))
+        val colonReq = capturedRequests.last().getAsJsonObject("params").getAsJsonObject("lspMessage").getAsJsonObject("params").getAsJsonObject("position")
+        assertEquals(expectedColonParamPos.line, colonReq.get("line").asInt)
+        assertEquals(expectedColonParamPos.character, colonReq.get("character").asInt)
+        capturedListener.onResponse(
+            """{"id":"123","result":{"lspResponse":{"jsonrpc":"2.0","id":"123","result":{"contents":{"kind":"markdown","value":"{required String a}\n\nthis is a doc"}}}}}"""
+        )
+        assertTrue(colonFuture.get(5, TimeUnit.SECONDS).contents.right.value.contains("this is a doc"))
+
+        // 3. Caret on `a` before ':' (`A(a|)`) falls back to named-arg doc when DAS returns InvalidType.
+        val paramOffset = code.indexOf("this.a") + "this.".length
+        val paramLoc = org.dartlang.analysis.server.protocol.Location(uri, paramOffset, 1, 4, 21, 4, 22)
+        val element = org.dartlang.analysis.server.protocol.Element(
+            org.dartlang.analysis.server.protocol.ElementKind.PARAMETER, "a", paramLoc, 0x04, null, "String", null, null
+        )
+        val suggestion = org.dartlang.analysis.server.protocol.CompletionSuggestion(
+            org.dartlang.analysis.server.protocol.CompletionSuggestionKind.NAMED_ARGUMENT,
+            950, "a: ", null, null, null, 3, 0, false, false, "this is a doc", "this is a doc",
+            null, null, null, element, null, null, null, null, null, "a", "String", null, null
+        )
+        bridgeServer.fetchCompletionSuggestions2 = { _, _ -> listOf(suggestion) }
+        val bareOffset = code.indexOf("A(a);") + "A(a".length
+        val bareFuture = bridgeServer.hover(HoverParams(TextDocumentIdentifier(uri), positionAt(bareOffset)))
+        capturedListener.onResponse(
+            """{"id":"123","result":{"lspResponse":{"jsonrpc":"2.0","id":"123","result":{"contents":{"kind":"markdown","value":"Type: `InvalidType`"}}}}}"""
+        )
+        val bareHover = bareFuture.get(5, TimeUnit.SECONDS)
+        assertTrue("Expected named-arg fallback doc, got: ${bareHover.contents.right.value}", bareHover.contents.right.value.contains("{required String a}"))
+        assertTrue(bareHover.contents.right.value.contains("this is a doc"))
+
+        // 4. Caret on real value expression (`A(a: myVar)`) must NOT redirect away from myVar.
+        val valueOffset = code.indexOf("A(a: myVar);") + "A(a: my".length
+        val valuePos = positionAt(valueOffset)
+        capturedRequests.clear()
+        val valueFuture = bridgeServer.hover(HoverParams(TextDocumentIdentifier(uri), valuePos))
+        val valueReq = capturedRequests.last().getAsJsonObject("params").getAsJsonObject("lspMessage").getAsJsonObject("params").getAsJsonObject("position")
+        assertEquals(valuePos.line, valueReq.get("line").asInt)
+        assertEquals(valuePos.character, valueReq.get("character").asInt)
+        capturedListener.onResponse(
+            """{"id":"123","result":{"lspResponse":{"jsonrpc":"2.0","id":"123","result":{"contents":{"kind":"markdown","value":"String myVar"}}}}}"""
+        )
+        assertEquals("String myVar", valueFuture.get(5, TimeUnit.SECONDS).contents.right.value)
     }
 
     private class MockLanguageClient : DartLanguageClient {

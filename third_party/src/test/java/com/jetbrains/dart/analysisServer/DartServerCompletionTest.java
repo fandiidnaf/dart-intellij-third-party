@@ -11,18 +11,25 @@ import com.intellij.platform.backend.documentation.AsyncDocumentation;
 import com.intellij.platform.backend.documentation.DocumentationData;
 import com.intellij.platform.backend.documentation.DocumentationResult;
 import com.intellij.platform.backend.documentation.DocumentationTarget;
+import com.intellij.lang.documentation.ide.IdeDocumentationTargetProvider;
+import com.intellij.psi.PsiFile;
 import com.intellij.testFramework.PlatformTestUtil;
 import com.intellij.testFramework.fixtures.CodeInsightFixtureTestCase;
 import com.intellij.testFramework.fixtures.impl.CodeInsightTestFixtureImpl;
 import com.intellij.util.containers.ContainerUtil;
 import com.jetbrains.lang.dart.analyzer.DartAnalysisServerService;
+import com.jetbrains.lang.dart.ide.documentation.DartNamedArgCompletionDocManager;
 import com.jetbrains.lang.dart.lsp.DartBridgeLspServerManager;
 import com.jetbrains.lang.dart.sdk.DartConfigurable;
 import com.jetbrains.lang.dart.util.DartTestUtils;
 import kotlin.coroutines.EmptyCoroutineContext;
 import kotlinx.coroutines.BuildersKt;
+import org.eclipse.lsp4j.CompletionItem;
+import org.eclipse.lsp4j.CompletionItemKind;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.List;
 
 public class DartServerCompletionTest extends CodeInsightFixtureTestCase {
   @Override
@@ -235,19 +242,193 @@ public class DartServerCompletionTest extends CodeInsightFixtureTestCase {
       assertNotNull("Expected 'a:' in lookup items", aItem);
       Object obj = aItem.getObject();
       assertTrue("Expected DocumentationTarget, got " + obj.getClass(), obj instanceof DocumentationTarget);
-      DocumentationTarget target = (DocumentationTarget)obj;
-      DocumentationResult docResult = ReadAction.compute(() -> target.computeDocumentation());
-      if (docResult instanceof AsyncDocumentation asyncDoc) {
-        docResult = BuildersKt.runBlocking(EmptyCoroutineContext.INSTANCE, (scope, cont) -> asyncDoc.getSupplier().invoke(cont));
-      }
-      assertTrue("Expected DocumentationData, got " + docResult, docResult instanceof DocumentationData);
-      String html = ((DocumentationData)docResult).getHtml();
+      String html = resolveDocumentationHtml((DocumentationTarget)obj);
       assertTrue("Expected field doc in HTML: " + html, html.contains("this is a doc"));
       assertTrue("Expected required String a in HTML: " + html, html.contains("required") && html.contains("String") && html.contains("a"));
     } finally {
       bridgeManager.stopBridgeServer();
       DartConfigurable.setExperimentalLspFeaturesEnabled(getProject(), false);
     }
+  }
+
+  public void testLspClassConstructorCompletionDocAndNamedArgHover() throws Exception {
+    DartConfigurable.setExperimentalLspFeaturesEnabled(getProject(), true);
+    DartAnalysisServerService das = DartAnalysisServerService.getInstance(getProject());
+    String code = """
+      /// something
+      /// ```dart
+      /// void main() {
+      ///   print("func");
+      /// }
+      /// ```
+      class A {
+        /// this is a class field doc
+        /// ```dart
+        /// void sample() {}
+        /// ```
+        final String a;
+
+        new({required this.a});
+      }
+
+      void main() {
+        A
+      }
+      """;
+    PsiFile psiFile = myFixture.configureByText("main.dart", code.replace("  A\n", "  A<caret>\n"));
+    DartBridgeLspServerManager bridgeManager = getProject().getService(DartBridgeLspServerManager.class);
+    bridgeManager.startBridgeServer();
+    try {
+      long deadline = System.currentTimeMillis() + 10_000;
+      while (!bridgeManager.isClientConnected() && System.currentTimeMillis() < deadline) {
+        PlatformTestUtil.dispatchAllEventsInIdeEventQueue();
+        Thread.sleep(50);
+      }
+      assertTrue("Bridge LSP server should be connected", bridgeManager.isClientConnected());
+      das.updateClientCapabilities(true);
+      myFixture.doHighlighting();
+      myFixture.complete(CompletionType.BASIC);
+      LookupEx activeLookup = LookupManager.getActiveLookup(getEditor());
+      assertNotNull("Expected active lookup", activeLookup);
+
+      LookupElement classItem = ContainerUtil.find(activeLookup.getItems(), e ->
+        "A".equals(e.getLookupString()) &&
+        e.getPsiElement() == null &&
+        e.getObject() instanceof DocumentationTarget &&
+        hasCompletionKind(e.getObject(), CompletionItemKind.Class));
+      assertNotNull("Expected Class 'A' item in lookup", classItem);
+      String classHtml = resolveDocumentationHtml((DocumentationTarget)classItem.getObject());
+      assertFalse("Raw ```dart fence must be rendered as HTML, got: " + classHtml, classHtml.contains("```dart"));
+      assertTrue("Expected class doc text & code in HTML: " + classHtml,
+                 classHtml.contains("something") && classHtml.contains("main") && classHtml.contains("func"));
+
+      LookupElement ctorItem = ContainerUtil.find(activeLookup.getItems(), e ->
+        e.getLookupString().startsWith("A(") &&
+        e.getObject() instanceof DocumentationTarget);
+      assertNotNull("Expected Constructor 'A(...)' item in lookup", ctorItem);
+      String ctorHtml = resolveDocumentationHtml((DocumentationTarget)ctorItem.getObject());
+      assertTrue("Expected constructor fallback class doc in HTML: " + ctorHtml,
+                 ctorHtml.contains("something") && ctorHtml.contains("required") && ctorHtml.contains("String"));
+      assertFalse("Raw ```dart fence must be rendered as HTML in constructor doc, got: " + ctorHtml, ctorHtml.contains("```dart"));
+
+      LookupManager.getInstance(getProject()).hideActiveLookup();
+
+      // Verify Quick Doc / hover at `A(a:      |)` and `A(a|)`
+      String callCode = code.replace("  A\n", "  A(a:      )\n");
+      myFixture.configureByText("main.dart", callCode);
+      das.updateFilesContent();
+      myFixture.doHighlighting();
+
+      int wsOffset = callCode.indexOf("A(a:      )") + "A(a:      ".length();
+      List<? extends DocumentationTarget> wsTargets =
+        IdeDocumentationTargetProvider.getInstance(getProject()).documentationTargets(getEditor(), getFile(), wsOffset);
+      assertFalse("Expected hover target in whitespace after ':'", wsTargets.isEmpty());
+      String wsHtml = resolveDocumentationHtml(wsTargets.get(0));
+      assertTrue("Expected parameter doc in whitespace after ':', got: " + wsHtml, wsHtml.contains("this is a class field doc"));
+
+      String bareCode = code.replace("  A\n", "  A(a)\n");
+      myFixture.configureByText("main.dart", bareCode);
+      das.updateFilesContent();
+      myFixture.doHighlighting();
+
+      int bareOffset = bareCode.indexOf("A(a)") + "A(a".length();
+      List<? extends DocumentationTarget> bareTargets =
+        IdeDocumentationTargetProvider.getInstance(getProject()).documentationTargets(getEditor(), getFile(), bareOffset);
+      assertFalse("Expected hover target before ':'", bareTargets.isEmpty());
+      String bareHtml = resolveDocumentationHtml(bareTargets.get(0));
+      assertTrue("Expected parameter doc before ':', got: " + bareHtml, bareHtml.contains("this is a class field doc"));
+    } finally {
+      bridgeManager.stopBridgeServer();
+      DartConfigurable.setExperimentalLspFeaturesEnabled(getProject(), false);
+    }
+  }
+
+  public void testLspSecondaryNamedArgDocPopupDuringValueCompletion() throws Exception {
+    DartConfigurable.setExperimentalLspFeaturesEnabled(getProject(), true);
+    DartAnalysisServerService das = DartAnalysisServerService.getInstance(getProject());
+    String code = """
+      class A {
+        /// this is a class field doc
+        /// ```dart
+        /// void sample() {}
+        /// ```
+        final String a;
+        final String b;
+
+        new({required this.a, this.b = ''});
+      }
+
+      void main() {
+        final myVal = '';
+        A(a:      );
+        A(a: my);
+        A(b:   );
+      }
+      """;
+    myFixture.configureByText("main.dart", code);
+    DartBridgeLspServerManager bridgeManager = getProject().getService(DartBridgeLspServerManager.class);
+    bridgeManager.startBridgeServer();
+    try {
+      long deadline = System.currentTimeMillis() + 10_000;
+      while (!bridgeManager.isClientConnected() && System.currentTimeMillis() < deadline) {
+        PlatformTestUtil.dispatchAllEventsInIdeEventQueue();
+        Thread.sleep(50);
+      }
+      assertTrue("Bridge LSP server should be connected", bridgeManager.isClientConnected());
+      das.updateClientCapabilities(true);
+      myFixture.doHighlighting();
+
+      DartNamedArgCompletionDocManager manager = new DartNamedArgCompletionDocManager(getProject());
+
+      // 1. Completion active at `A(a:      |)` -> resolves parameter `a` doc HTML
+      int wsOffset = code.indexOf("A(a:      );") + "A(a:      ".length();
+      getEditor().getCaretModel().moveToOffset(wsOffset);
+      myFixture.complete(CompletionType.BASIC);
+      assertNotNull("Expected value completion lookup after ':'", LookupManager.getActiveLookup(getEditor()));
+      var wsDoc = manager.resolveNamedArgDocHtml(getEditor(), getFile(), wsOffset);
+      assertNotNull("Expected secondary parameter doc in whitespace after ':'", wsDoc);
+      assertEquals("a", wsDoc.getParamName());
+      assertTrue("Expected rendered field doc: " + wsDoc.getHtml(), wsDoc.getHtml().contains("this is a class field doc"));
+      assertFalse(wsDoc.getHtml().contains("```dart"));
+      LookupManager.getInstance(getProject()).hideActiveLookup();
+
+      // 2. Completion active at `A(a: my|)` -> still resolves parameter `a` doc HTML
+      int typingOffset = code.indexOf("A(a: my);") + "A(a: my".length();
+      getEditor().getCaretModel().moveToOffset(typingOffset);
+      myFixture.complete(CompletionType.BASIC);
+      var typingDoc = manager.resolveNamedArgDocHtml(getEditor(), getFile(), typingOffset);
+      assertNotNull("Expected secondary parameter doc while typing value", typingDoc);
+      assertEquals("a", typingDoc.getParamName());
+      assertTrue(typingDoc.getHtml().contains("this is a class field doc"));
+      LookupManager.getInstance(getProject()).hideActiveLookup();
+
+      // 3. Parameter `b` without `///` doc -> suppressed
+      int noDocOffset = code.indexOf("A(b:   );") + "A(b:   ".length();
+      var noDoc = manager.resolveNamedArgDocHtml(getEditor(), getFile(), noDocOffset);
+      assertNull("Expected no secondary doc for parameter without /// comment", noDoc);
+    } finally {
+      bridgeManager.stopBridgeServer();
+      DartConfigurable.setExperimentalLspFeaturesEnabled(getProject(), false);
+    }
+  }
+
+  private static boolean hasCompletionKind(@NotNull Object obj, @NotNull CompletionItemKind expectedKind) {
+    try {
+      var method = obj.getClass().getMethod("getCompletionItem");
+      Object item = method.invoke(obj);
+      return item instanceof CompletionItem ci && ci.getKind() == expectedKind;
+    } catch (Exception ignored) {
+      return false;
+    }
+  }
+
+  private static @NotNull String resolveDocumentationHtml(@NotNull DocumentationTarget target) throws Exception {
+    DocumentationResult docResult = ReadAction.compute(() -> target.computeDocumentation());
+    if (docResult instanceof AsyncDocumentation asyncDoc) {
+      docResult = BuildersKt.runBlocking(EmptyCoroutineContext.INSTANCE, (scope, cont) -> asyncDoc.getSupplier().invoke(cont));
+    }
+    assertTrue("Expected DocumentationData, got " + docResult, docResult instanceof DocumentationData);
+    return ((DocumentationData)docResult).getHtml();
   }
 
   // TODO(jwren) revisit to fix or remove
