@@ -533,20 +533,32 @@ public final class DartServerCompletionContributor extends CompletionContributor
       }
 
       // icon
-      Icon icon = getBaseImage(element);
-      if (icon != null) {
-        IconManager iconManager = IconManager.getInstance();
-        if (suggestion.getKind().equals(CompletionSuggestionKind.OVERRIDE)) {
-          icon = iconManager.createRowIcon(icon, AllIcons.Gutter.OverridingMethod);
+      Icon colorIcon = null;
+      if (location != null && DartCompletionColorResolver.isColorTypeName(returnType)) {
+        Integer argb = DartCompletionColorResolver.getInstance(project).resolveColorForDasLocation(location, element.getName());
+        if (argb != null) {
+          colorIcon = new DartColorIcon(argb);
         }
-        else {
-          icon = iconManager.createRowIcon(icon, element.isPrivate() ? PlatformIcons.PRIVATE_ICON
-                                                                  : PlatformIcons.PUBLIC_ICON);
-          icon = applyOverlay(icon, element.isFinal(), AllIcons.Nodes.FinalMark);
-          icon = applyOverlay(icon, element.isConst(), AllIcons.Nodes.FinalMark);
-        }
+      }
+      if (colorIcon != null) {
+        lookup = lookup.withIcon(colorIcon);
+      }
+      else {
+        Icon icon = getBaseImage(element);
+        if (icon != null) {
+          IconManager iconManager = IconManager.getInstance();
+          if (suggestion.getKind().equals(CompletionSuggestionKind.OVERRIDE)) {
+            icon = iconManager.createRowIcon(icon, AllIcons.Gutter.OverridingMethod);
+          }
+          else {
+            icon = iconManager.createRowIcon(icon, element.isPrivate() ? PlatformIcons.PRIVATE_ICON
+                                                                    : PlatformIcons.PUBLIC_ICON);
+            icon = applyOverlay(icon, element.isFinal(), AllIcons.Nodes.FinalMark);
+            icon = applyOverlay(icon, element.isConst(), AllIcons.Nodes.FinalMark);
+          }
 
-        lookup = lookup.withIcon(icon);
+          lookup = lookup.withIcon(icon);
+        }
       }
 
       // Prepare for typing arguments, if any.

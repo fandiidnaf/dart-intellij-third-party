@@ -5,6 +5,8 @@
  */
 package com.jetbrains.lang.dart.lsp
 
+import com.intellij.codeInsight.completion.CompletionParameters
+import com.intellij.codeInsight.lookup.LookupElement
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.editor.colors.TextAttributesKey
 import com.intellij.openapi.project.Project
@@ -20,6 +22,8 @@ import com.intellij.platform.dartlsp.api.LspServerNotificationsHandler
 import com.intellij.platform.dartlsp.api.ProjectWideLspServerDescriptor
 import com.jetbrains.lang.dart.analyzer.DartLocalFileInfo
 import com.jetbrains.lang.dart.analyzer.getDartFileInfo
+import com.jetbrains.lang.dart.ide.completion.DartColorIcon
+import com.jetbrains.lang.dart.ide.completion.DartCompletionColorResolver
 import com.jetbrains.lang.dart.ide.errorTreeView.DartProblemsView
 import com.intellij.platform.dartlsp.api.customization.LspCallHierarchyCustomizer
 import com.intellij.platform.dartlsp.api.customization.LspCallHierarchyDisabled
@@ -181,6 +185,8 @@ class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor
             return LspCommunicationChannel.Socket(port, startProcess = false)
         }
 
+    private val completionSupport = DartLspCompletionSupport(project)
+
     override val lspCustomization: LspCustomization = object : LspCustomization() {
         override val hoverCustomizer = LspHoverSupport()
         
@@ -193,7 +199,7 @@ class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor
         override val goToTypeDefinitionCustomizer = LspGoToTypeDefinitionSupport()
         override val completionCustomizer: LspCompletionCustomizer
             get() = if (DartAnalysisServerService.isLspCompletionEnabled(project)) {
-                DartLspCompletionSupport
+                completionSupport
             } else {
                 LspCompletionDisabled
             }
@@ -270,11 +276,30 @@ class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor
     }
 }
 
-object DartLspCompletionSupport : LspCompletionSupport() {
-    public override fun getIcon(item: CompletionItem): Icon? = when (item.kind) {
-        CompletionItemKind.Constructor -> AllIcons.Nodes.ClassInitializer
-        CompletionItemKind.Function -> AllIcons.Nodes.Lambda
-        else -> super.getIcon(item)
+open class DartLspCompletionSupport(private val project: Project? = null) : LspCompletionSupport() {
+    companion object : DartLspCompletionSupport(null)
+
+    override fun createLookupElement(parameters: CompletionParameters, item: CompletionItem): LookupElement? {
+        if (project != null && !project.isDisposed) {
+            DartCompletionColorResolver.getInstance(project).registerShadeContext(parameters, item)
+        }
+        return super.createLookupElement(parameters, item)
+    }
+
+    public override fun getIcon(item: CompletionItem): Icon? {
+        if (project != null && !project.isDisposed) {
+            val resolver = DartCompletionColorResolver.getInstance(project)
+            if (resolver.isColorCompletionItem(item)) {
+                resolver.resolveColorForCompletionItem(item)?.let { argb ->
+                    return DartColorIcon(argb)
+                }
+            }
+        }
+        return when (item.kind) {
+            CompletionItemKind.Constructor -> AllIcons.Nodes.ClassInitializer
+            CompletionItemKind.Function -> AllIcons.Nodes.Lambda
+            else -> super.getIcon(item)
+        }
     }
 }
 
