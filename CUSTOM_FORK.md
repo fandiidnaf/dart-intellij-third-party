@@ -64,11 +64,11 @@ Two distinct pipelines exist depending on IDE settings and Dart SDK version:
 ### C. Custom Plugin Metadata, Versioning & Archive Naming
 - [`third_party/src/main/resources/META-INF/plugin.xml`](third_party/src/main/resources/META-INF/plugin.xml): `<name>Dart-Custom</name>` (keeping `<id>Dart</id>`).
 - [`third_party/settings.gradle.kts`](third_party/settings.gradle.kts): `rootProject.name = "Dart-Custom"`.
-- [`third_party/gradle.properties`](third_party/gradle.properties): `pluginName = Dart-Custom`, `pluginId = Dart`, `pluginVersion = 512.0.2-custom` (bump as needed).
+- [`third_party/gradle.properties`](third_party/gradle.properties): `pluginName = Dart-Custom`, `pluginId = Dart`, `pluginVersion = 513.0.0-custom` (bump as needed).
 - [`third_party/build.gradle.kts`](third_party/build.gradle.kts): reads `pluginVersion` property when present and outputs `<pluginName>-<pluginVersion>.zip` from `buildPlugin`.
 
 ### D. Local Mac Gradle & JDK Alignment
-- [`third_party/gradle/wrapper/gradle-wrapper.properties`](third_party/gradle/wrapper/gradle-wrapper.properties): pinned to the latest Gradle `-all` distribution already cached locally on this Mac (currently `gradle-9.9.2-all.zip`, shared with the Flutter and Android tutorial workspaces to save disk space).
+- [`third_party/gradle/wrapper/gradle-wrapper.properties`](third_party/gradle/wrapper/gradle-wrapper.properties): pinned to the latest Gradle `-all` distribution already cached locally on this Mac (currently `gradle-9.9.3-all.zip`, shared with the Flutter and Android tutorial workspaces to save disk space).
 
 ### E. Regression Tests
 - [`third_party/src/test/java/com/jetbrains/lang/dart/lsp/DartBridgeLspServerTest.kt`](third_party/src/test/java/com/jetbrains/lang/dart/lsp/DartBridgeLspServerTest.kt): unit tests for `label: "a:"` (`labelDetailsSupport`), `resolveCompletionItem`, no marker leakage, and type-only fallback without `///`.
@@ -102,7 +102,7 @@ Before running builds or updating `gradle-wrapper.properties`:
    - Local Gradle wrapper cache: `ls -lh ~/.gradle/wrapper/dists`
    - Current official Gradle release: `https://services.gradle.org/versions/current`
    - Local JDK / Android Studio JBR: `~/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/java -version` (and `echo $JAVA_HOME`)
-2. **Rule**: Always prefer the **latest Gradle `-all` version and JDK already cached/installed on this Mac** (e.g. `gradle-9.9.2-all.zip` + Android Studio JBR) or verify online if a newer shared version is already in use across the user's Flutter/Android projects.
+2. **Rule**: Always prefer the **latest Gradle `-all` version and JDK already cached/installed on this Mac** (e.g. `gradle-9.9.3-all.zip` + Android Studio JBR) or verify online if a newer shared version is already in use across the user's Flutter/Android projects.
 3. **Always research latest info online** when evaluating dependency/plugin/IDE version bumps (e.g., `intellijPlatform` plugin, `ideaVersion`, Kotlin/Gradle compatibility).
 
 ### Step 3: Merge Upstream & Update Version
