@@ -122,7 +122,9 @@ import org.eclipse.lsp4j.services.LanguageClientAware
 import org.eclipse.lsp4j.services.TextDocumentService
 import org.eclipse.lsp4j.services.WorkspaceService
 import java.lang.reflect.Type
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -621,23 +623,48 @@ class DartBridgeLspServer(private val project: Project) : DartLanguageServer, Te
 
     override fun hover(params: HoverParams): CompletableFuture<Hover> {
         val inspection = inspectHoverNamedArg(params)
-        return forwardRequest("textDocument/hover", inspection.effectiveParams, Hover::class.java).thenCompose { hover ->
+        val rawFuture = forwardRequest("textDocument/hover", inspection.effectiveParams, Hover::class.java)
+        val resultFuture = CompletableFuture<Hover>()
+        resultFuture.whenComplete { _, _ ->
+            if (resultFuture.isCancelled) {
+                rawFuture.cancel(true)
+            }
+        }
+        rawFuture.whenComplete { hover, error ->
+            val rootError = (error as? CompletionException)?.cause ?: error
+            if (rawFuture.isCancelled || rootError is CancellationException) {
+                resultFuture.cancel(false)
+                return@whenComplete
+            }
+            if (error != null) {
+                resultFuture.completeExceptionally(error)
+                return@whenComplete
+            }
             if (hover != null && !isInvalidTypeHover(hover)) {
-                return@thenCompose CompletableFuture.completedFuture(hover)
+                resultFuture.complete(hover)
+                return@whenComplete
             }
             val fallbackFile = inspection.fallbackFile
             val fallbackParamName = inspection.fallbackParamName
             if (fallbackFile == null || fallbackParamName.isNullOrBlank()) {
-                return@thenCompose CompletableFuture.completedFuture(hover)
+                resultFuture.complete(hover)
+                return@whenComplete
             }
-            CompletableFuture.supplyAsync({
-                runCatching {
-                    buildNamedArgHover(fallbackFile, inspection.fallbackOffset, fallbackParamName)
-                }.onFailure { e ->
-                    logger.info("Failed to resolve fallback hover for named argument $fallbackParamName: ${e.message}")
-                }.getOrNull() ?: hover
-            }, AppExecutorUtil.getAppExecutorService())
+            AppExecutorUtil.getAppExecutorService().execute {
+                if (resultFuture.isCancelled) return@execute
+                try {
+                    val fallback = runCatching {
+                        buildNamedArgHover(fallbackFile, inspection.fallbackOffset, fallbackParamName)
+                    }.onFailure { e ->
+                        logger.info("Failed to resolve fallback hover for named argument $fallbackParamName: ${e.message}")
+                    }.getOrNull()
+                    resultFuture.complete(fallback ?: hover)
+                } catch (t: Throwable) {
+                    resultFuture.completeExceptionally(t)
+                }
+            }
         }
+        return resultFuture
     }
 
     // Note: We advertise linkSupport: true in server.setClientCapabilities (see RequestUtilities.java)
