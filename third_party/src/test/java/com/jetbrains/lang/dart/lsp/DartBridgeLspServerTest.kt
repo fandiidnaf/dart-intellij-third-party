@@ -4087,11 +4087,13 @@ class DartBridgeLspServerTest : DartCodeInsightFixtureTestCase() {
         val expectedParamPos = positionAt(code.indexOf("A(a:      );") + "A(".length)
         capturedRequests.clear()
         val wsFuture = bridgeServer.hover(HoverParams(TextDocumentIdentifier(uri), positionAt(wsOffset)))
-        val wsReq = capturedRequests.last().getAsJsonObject("params").getAsJsonObject("lspMessage").getAsJsonObject("params").getAsJsonObject("position")
+        val wsLast = capturedRequests.last()
+        val wsId = wsLast.get("id").asString
+        val wsReq = wsLast.getAsJsonObject("params").getAsJsonObject("lspMessage").getAsJsonObject("params").getAsJsonObject("position")
         assertEquals(expectedParamPos.line, wsReq.get("line").asInt)
         assertEquals(expectedParamPos.character, wsReq.get("character").asInt)
         capturedListener.onResponse(
-            """{"id":"123","result":{"lspResponse":{"jsonrpc":"2.0","id":"123","result":{"contents":{"kind":"markdown","value":"{required String a}\n\nthis is a doc"}}}}}"""
+            """{"id":"$wsId","result":{"lspResponse":{"jsonrpc":"2.0","id":"$wsId","result":{"contents":{"kind":"markdown","value":"{required String a}\n\nthis is a doc"}}}}}"""
         )
         assertTrue(wsFuture.get(5, TimeUnit.SECONDS).contents.right.value.contains("this is a doc"))
 
@@ -4100,11 +4102,13 @@ class DartBridgeLspServerTest : DartCodeInsightFixtureTestCase() {
         val expectedColonParamPos = positionAt(code.indexOf("A(a:);") + "A(".length)
         capturedRequests.clear()
         val colonFuture = bridgeServer.hover(HoverParams(TextDocumentIdentifier(uri), positionAt(colonOffset)))
-        val colonReq = capturedRequests.last().getAsJsonObject("params").getAsJsonObject("lspMessage").getAsJsonObject("params").getAsJsonObject("position")
+        val colonLast = capturedRequests.last()
+        val colonId = colonLast.get("id").asString
+        val colonReq = colonLast.getAsJsonObject("params").getAsJsonObject("lspMessage").getAsJsonObject("params").getAsJsonObject("position")
         assertEquals(expectedColonParamPos.line, colonReq.get("line").asInt)
         assertEquals(expectedColonParamPos.character, colonReq.get("character").asInt)
         capturedListener.onResponse(
-            """{"id":"123","result":{"lspResponse":{"jsonrpc":"2.0","id":"123","result":{"contents":{"kind":"markdown","value":"{required String a}\n\nthis is a doc"}}}}}"""
+            """{"id":"$colonId","result":{"lspResponse":{"jsonrpc":"2.0","id":"$colonId","result":{"contents":{"kind":"markdown","value":"{required String a}\n\nthis is a doc"}}}}}"""
         )
         assertTrue(colonFuture.get(5, TimeUnit.SECONDS).contents.right.value.contains("this is a doc"))
 
@@ -4121,9 +4125,11 @@ class DartBridgeLspServerTest : DartCodeInsightFixtureTestCase() {
         )
         bridgeServer.fetchCompletionSuggestions2 = { _, _ -> listOf(suggestion) }
         val bareOffset = code.indexOf("A(a);") + "A(a".length
+        capturedRequests.clear()
         val bareFuture = bridgeServer.hover(HoverParams(TextDocumentIdentifier(uri), positionAt(bareOffset)))
+        val bareId = capturedRequests.last().get("id").asString
         capturedListener.onResponse(
-            """{"id":"123","result":{"lspResponse":{"jsonrpc":"2.0","id":"123","result":{"contents":{"kind":"markdown","value":"Type: `InvalidType`"}}}}}"""
+            """{"id":"$bareId","result":{"lspResponse":{"jsonrpc":"2.0","id":"$bareId","result":{"contents":{"kind":"markdown","value":"Type: `InvalidType`"}}}}}"""
         )
         val bareHover = bareFuture.get(5, TimeUnit.SECONDS)
         assertTrue("Expected named-arg fallback doc, got: ${bareHover.contents.right.value}", bareHover.contents.right.value.contains("{required String a}"))
@@ -4134,11 +4140,13 @@ class DartBridgeLspServerTest : DartCodeInsightFixtureTestCase() {
         val valuePos = positionAt(valueOffset)
         capturedRequests.clear()
         val valueFuture = bridgeServer.hover(HoverParams(TextDocumentIdentifier(uri), valuePos))
-        val valueReq = capturedRequests.last().getAsJsonObject("params").getAsJsonObject("lspMessage").getAsJsonObject("params").getAsJsonObject("position")
+        val valueLast = capturedRequests.last()
+        val valueId = valueLast.get("id").asString
+        val valueReq = valueLast.getAsJsonObject("params").getAsJsonObject("lspMessage").getAsJsonObject("params").getAsJsonObject("position")
         assertEquals(valuePos.line, valueReq.get("line").asInt)
         assertEquals(valuePos.character, valueReq.get("character").asInt)
         capturedListener.onResponse(
-            """{"id":"123","result":{"lspResponse":{"jsonrpc":"2.0","id":"123","result":{"contents":{"kind":"markdown","value":"String myVar"}}}}}"""
+            """{"id":"$valueId","result":{"lspResponse":{"jsonrpc":"2.0","id":"$valueId","result":{"contents":{"kind":"markdown","value":"String myVar"}}}}}"""
         )
         assertEquals("String myVar", valueFuture.get(5, TimeUnit.SECONDS).contents.right.value)
     }
