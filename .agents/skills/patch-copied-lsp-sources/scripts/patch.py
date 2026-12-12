@@ -259,6 +259,9 @@ codeLens.LspCodeVisionProvider.description=Displays code lens information from L
 lsp.rename.prepare.progress.title=Preparing Rename\\u2026
 lsp.rename.progress.title=Renaming\\u2026
 lsp.rename.action.text=LSP-Based Rename
+
+lsp.will.rename.files.progress.title=Collecting references\\u2026
+lsp.will.rename.files.skip=Skip
 '''
 
     with open(properties_path, "w", encoding="utf-8") as f:
@@ -483,18 +486,62 @@ fun getDocumentFilterPattern(filter: DocumentFilter): Either<String, Any>? {
         with open(lsp_server_impl_path, "w", encoding="utf-8") as f:
             f.write(server_content)
 
-    # 12. Make LspStructureViewFactory public so DartStructureViewFactory (Java) can delegate to it
+    # 12. Make LspStructureViewFactory public so DartStructureViewFactory (Java) can delegate to it,
+    # and load/cache documentSymbols in LspStructureViewRoot.getChildren() off the EDT.
     structure_view_factory_path = os.path.join(base_dir, "third_party/thirdPartySrc/platform-lsp/src/com/intellij/platform/dartlsp/impl/structureView/LspStructureViewFactory.kt")
     if os.path.exists(structure_view_factory_path):
         with open(structure_view_factory_path, "r", encoding="utf-8") as f:
             factory_content = f.read()
-        if "internal class LspStructureViewFactory" in factory_content:
+        app_manager_import = "import com.intellij.openapi.application.ApplicationManager"
+        if app_manager_import not in factory_content:
             factory_content = factory_content.replace(
-                "internal class LspStructureViewFactory",
-                "class LspStructureViewFactory"
+                "import com.intellij.navigation.ItemPresentation\n",
+                f"import com.intellij.navigation.ItemPresentation\n{app_manager_import}\n"
             )
-            with open(structure_view_factory_path, "w", encoding="utf-8") as f:
-                f.write(factory_content)
+        factory_content = factory_content.replace(
+            "internal class LspStructureViewFactory",
+            "class LspStructureViewFactory"
+        )
+        factory_content = factory_content.replace(
+            "root = LspStructureViewRoot(support, psiFile, support.getDocumentSymbols())",
+            "root = LspStructureViewRoot(support, psiFile)"
+        )
+        old_root_block = """private class LspStructureViewRoot(
+  private val support: LspStructureViewSupport,
+  private val psiFile: PsiFile,
+  private val documentSymbols: List<DocumentSymbol>,
+) : StructureViewTreeElement {
+  override fun getValue(): PsiFile = psiFile
+
+  override fun getChildren(): Array<LspDocumentSymbolTreeElement> {
+    return documentSymbols.map { LspDocumentSymbolTreeElement(support, it) }.toTypedArray()
+  }"""
+        new_root_block = """private class LspStructureViewRoot(
+  private val support: LspStructureViewSupport,
+  private val psiFile: PsiFile,
+) : StructureViewTreeElement {
+  @Volatile
+  private var cachedChildren: Array<LspDocumentSymbolTreeElement>? = null
+
+  override fun getValue(): PsiFile = psiFile
+
+  override fun getChildren(): Array<LspDocumentSymbolTreeElement> {
+    cachedChildren?.let { return it }
+    if (ApplicationManager.getApplication().isDispatchThread) {
+      return emptyArray()
+    }
+
+    val symbols = support.getDocumentSymbols()
+    val children = symbols.map { LspDocumentSymbolTreeElement(support, it) }.toTypedArray()
+    if (symbols.isNotEmpty()) {
+      cachedChildren = children
+    }
+    return children
+  }"""
+        if old_root_block in factory_content:
+            factory_content = factory_content.replace(old_root_block, new_root_block)
+        with open(structure_view_factory_path, "w", encoding="utf-8") as f:
+            f.write(factory_content)
     # 13. Make CurrentActionHolder internal in LspImplicitReferenceProvider.kt for tests
     implicit_ref_path = os.path.join(base_dir, "third_party/thirdPartySrc/platform-lsp/src/com/intellij/platform/dartlsp/impl/features/navigation/LspImplicitReferenceProvider.kt")
     if os.path.exists(implicit_ref_path):
@@ -542,7 +589,1450 @@ fun getDocumentFilterPattern(filter: DocumentFilter): Either<String, Any>? {
             with open(lsp4j_client_path, "w", encoding="utf-8") as f:
                 f.write(lsp4j_client_content)
 
+    # 16. Backport IJPL-235332 (47bd3c0a) so LspImportOptimizer supports command-based source.organizeImports
+    # 16a. LspServerImpl.kt
+    if os.path.exists(lsp_server_impl_path):
+        with open(lsp_server_impl_path, "r", encoding="utf-8") as f:
+            server_content = f.read()
+        ijpl_235332_imports = [
+            "import com.intellij.openapi.progress.ProgressManager",
+            "import com.intellij.openapi.progress.util.ProgressIndicatorUtils",
+            "import com.intellij.util.concurrency.Semaphore",
+            "import kotlinx.coroutines.launch",
+            "import org.eclipse.lsp4j.Command",
+            "import org.eclipse.lsp4j.ExecuteCommandParams",
+            "import org.eclipse.lsp4j.WorkspaceEdit",
+        ]
+        for imp in ijpl_235332_imports:
+            if imp not in server_content:
+                server_content = server_content.replace(
+                    "import com.intellij.openapi.project.Project\n",
+                    f"import com.intellij.openapi.project.Project\n{imp}\n"
+                )
+        server_content = server_content.replace(
+            "internal val serverNotificationsHandler: LspServerNotificationsHandler = LspServerNotificationsHandlerImpl(this)",
+            "internal val serverNotificationsHandler: LspServerNotificationsHandlerImpl = LspServerNotificationsHandlerImpl(this)"
+        )
+        old_is_supported = """    return descriptor.isSupportedFile(file)
+      .also { if (!it) unsupportedFilePaths.add(file.path) }
+  }"""
+        new_is_supported = """    return descriptor.isSupportedFile(file)
+      .also { if (!it) unsupportedFilePaths.add(file.path) }
+  }
+
+  /**
+   * Sends a [workspace/executeCommand](https://microsoft.github.io/language-server-protocol/specification/#workspace_executeCommand)
+   * request to the server and waits for whichever comes first:
+   *  - a `workspace/applyEdit` request from the server - in this case this function returns the corresponding [WorkspaceEdit],
+   *  and it is up to the caller to apply it;
+   *  - a response to the `executeCommand` request (any response, including an error) - in this case this function returns `null`.
+   *
+   * Waiting is cancellable, so this function is safe to call inside a cancellable read action.
+   *
+   * Backported from IJPL-235332 (commit 47bd3c0a).
+   */
+  @RequiresBackgroundThread
+  internal fun executeCommandExpectingWorkspaceEdit(command: Command): WorkspaceEdit? {
+    // Released as soon as either the server sends a `workspace/applyEdit` request or the `executeCommand` request gets a response.
+    val semaphore = Semaphore(1)
+    var workspaceEdit: WorkspaceEdit? = null
+
+    try {
+      serverNotificationsHandler.nextApplyEditHandler = { edit ->
+        workspaceEdit = edit
+        semaphore.up()
+      }
+
+      LspServerManagerImpl.getInstanceImpl(project).cs.launch {
+        try {
+          sendRequest { it.workspaceService.executeCommand(ExecuteCommandParams(command.command, command.arguments)) }
+        }
+        finally {
+          semaphore.up()
+        }
+      }
+
+      @Suppress("UsagesOfObsoleteApi")
+      ProgressIndicatorUtils.awaitWithCheckCanceled(semaphore, ProgressManager.getInstance().progressIndicator)
+    }
+    finally {
+      serverNotificationsHandler.nextApplyEditHandler = null
+    }
+
+    return workspaceEdit
+  }"""
+        if "executeCommandExpectingWorkspaceEdit" not in server_content and old_is_supported in server_content:
+            server_content = server_content.replace(old_is_supported, new_is_supported)
+        with open(lsp_server_impl_path, "w", encoding="utf-8") as f:
+            f.write(server_content)
+
+    # 16b. LspServerNotificationsHandlerImpl.kt
+    if os.path.exists(handler_path):
+        with open(handler_path, "r", encoding="utf-8") as f:
+            handler_content = f.read()
+        if "import org.eclipse.lsp4j.WorkspaceEdit\n" not in handler_content:
+            handler_content = handler_content.replace(
+                "import org.eclipse.lsp4j.WorkspaceFolder\n",
+                "import org.eclipse.lsp4j.WorkspaceEdit\nimport org.eclipse.lsp4j.WorkspaceFolder\n"
+            )
+        old_apply_edit = """  private val ansiDecoder = AnsiEscapeDecoder()
+
+  override fun applyEdit(params: ApplyWorkspaceEditParams): CompletableFuture<ApplyWorkspaceEditResponse> {
+    val future = CompletableFuture<ApplyWorkspaceEditResponse>()"""
+        new_apply_edit = """  private val ansiDecoder = AnsiEscapeDecoder()
+
+  /**
+   * When set (by [LspServerImpl.executeCommandExpectingWorkspaceEdit]), incoming `workspace/applyEdit` requests are handled by
+   * this handler instead of being applied in the usual way. Written and read on different threads, hence `@Volatile`.
+   *
+   * Backported from IJPL-235332 (commit 47bd3c0a).
+   */
+  @Volatile
+  internal var nextApplyEditHandler: ((WorkspaceEdit) -> Unit)? = null
+
+  override fun applyEdit(params: ApplyWorkspaceEditParams): CompletableFuture<ApplyWorkspaceEditResponse> {
+    nextApplyEditHandler?.let { handler ->
+      nextApplyEditHandler = null
+      handler(params.edit)
+      // a bit of cheating here: at this moment the edit is not yet applied; there are no known issues because of that
+      return completedFuture(ApplyWorkspaceEditResponse(true))
+    }
+
+    val future = CompletableFuture<ApplyWorkspaceEditResponse>()"""
+        if "nextApplyEditHandler" not in handler_content and old_apply_edit in handler_content:
+            handler_content = handler_content.replace(old_apply_edit, new_apply_edit)
+        with open(handler_path, "w", encoding="utf-8") as f:
+            f.write(handler_content)
+
+    # 16c. LspImportOptimizer.kt
+    import_optimizer_path = os.path.join(
+        base_dir,
+        "third_party/thirdPartySrc/platform-lsp/src/com/intellij/platform/dartlsp/impl/features/formatter/LspImportOptimizer.kt"
+    )
+    if os.path.exists(import_optimizer_path):
+        with open(import_optimizer_path, "r", encoding="utf-8") as f:
+            optimizer_content = f.read()
+        optimizer_imports = [
+            "import com.intellij.platform.dartlsp.impl.LspServerImpl",
+            "import com.intellij.platform.dartlsp.impl.features.intention.toCodeAction",
+            "import com.intellij.platform.dartlsp.impl.util.LspWorkspaceEditApplier",
+            "import org.eclipse.lsp4j.WorkspaceEdit",
+        ]
+        for imp in optimizer_imports:
+            if imp not in optimizer_content:
+                optimizer_content = optimizer_content.replace(
+                    "import com.intellij.psi.PsiFile\n",
+                    f"{imp}\nimport com.intellij.psi.PsiFile\n"
+                )
+        old_optimizer_body = """    val codeAction = requestCodeAction(lspServer, virtualFile) ?: return noResult
+    val intentionAction = LspIntentionAction(lspServer, codeAction)
+    if (!intentionAction.isAvailable { isReasonableOrganizeImportsAction(lspServer, virtualFile, it) }) return noResult
+
+    return Runnable {
+      intentionAction.invoke(virtualFile)
+    }
+  }
+
+  private fun requestCodeAction(lspServer: LspServer, virtualFile: VirtualFile): CodeAction? {
+    val codeActionContext = CodeActionContext().apply {
+      diagnostics = emptyList()
+      triggerKind = CodeActionTriggerKind.Invoked
+      only = listOf(SourceOrganizeImports)
+    }
+
+    // Send code action request per document (cell). For regular files, there's one document.
+    val results = lspServer.documentMapping.getDocumentsInFileSync(virtualFile).mapNotNull { lspDocument ->
+      val params = CodeActionParams(
+        lspDocument.id,
+        Range(Position(0, 0), Position(0, 0)), // doesn't matter
+        codeActionContext,
+      )
+
+      // Only one code action supported as UI does not suppose selection of the one import
+      // option from the list (like it is processed in VS Code)
+      lspServer.sendRequestSync { it.textDocumentService.codeAction(params) }?.singleOrNull()?.right
+    }
+
+    return results.firstOrNull()
+  }
+
+  private fun isReasonableOrganizeImportsAction(lspServer: LspServer, virtualFile: VirtualFile, codeAction: CodeAction): Boolean {
+    val currentFileUri = lspServer.descriptor.getFileUri(virtualFile)
+    if (codeAction.kind != SourceOrganizeImports) return false
+    if (codeAction.command != null) return false // not expected for the Optimize Imports action
+    val edit = codeAction.edit ?: return false
+    if (edit.changes != null && edit.documentChanges != null) return false
+    if (edit.changes.isNullOrEmpty() && edit.documentChanges.isNullOrEmpty()) return false
+    if (edit.changes?.any { it.key != currentFileUri } == true) return false // other files editing is not expected
+    if (edit.documentChanges?.any { it.isRight } == true) return false // ResourceOperation is not expected
+    if (edit.documentChanges?.any { it.left?.textDocument?.uri != currentFileUri } == true) return false // other files editing is not expected
+    return true
+  }"""
+        new_optimizer_body = """    val codeAction = requestCodeAction(lspServer, virtualFile) ?: return noResult
+
+    val intentionAction = LspIntentionAction(lspServer, codeAction)
+    if (!intentionAction.isAvailable()) return noResult
+
+    val command = codeAction.command
+    // If codeAction.edit is null or effectively a no-op, handle Command in a synchronous way (see IJPL-235332)
+    if ((codeAction.edit == null || codeAction.edit == WorkspaceEdit()) && command != null) {
+      val edit = (lspServer as LspServerImpl).executeCommandExpectingWorkspaceEdit(command) ?: return noResult
+      val applier = LspWorkspaceEditApplier.create(lspServer, edit) ?: return noResult
+      return Runnable {
+        applier.applyWorkspaceEdit()
+      }
+    }
+
+    return Runnable {
+      intentionAction.invoke(virtualFile)
+    }
+  }
+
+  private fun requestCodeAction(lspServer: LspServer, virtualFile: VirtualFile): CodeAction? {
+    val codeActionContext = CodeActionContext().apply {
+      diagnostics = emptyList()
+      triggerKind = CodeActionTriggerKind.Invoked
+      only = listOf(SourceOrganizeImports)
+    }
+
+    // Send code action request per document (cell). For regular files, there's one document.
+    val results = lspServer.documentMapping.getDocumentsInFileSync(virtualFile).mapNotNull { lspDocument ->
+      val params = CodeActionParams(
+        lspDocument.id,
+        Range(Position(0, 0), Position(0, 0)), // doesn't matter
+        codeActionContext,
+      )
+
+      // Only one code action supported as UI does not suppose selection of the one import
+      // option from the list (like it is processed in VS Code)
+      lspServer.sendRequestSync { it.textDocumentService.codeAction(params) }?.singleOrNull()?.toCodeAction()
+    }
+
+    return results.firstOrNull()
+  }"""
+        if old_optimizer_body in optimizer_content:
+            optimizer_content = optimizer_content.replace(old_optimizer_body, new_optimizer_body)
+        with open(import_optimizer_path, "w", encoding="utf-8") as f:
+            f.write(optimizer_content)
+
+    # 16d. LspIntentionAction.kt
+    intention_action_path = os.path.join(
+        base_dir,
+        "third_party/thirdPartySrc/platform-lsp/src/com/intellij/platform/dartlsp/api/customization/LspIntentionAction.kt"
+    )
+    if os.path.exists(intention_action_path):
+        with open(intention_action_path, "r", encoding="utf-8") as f:
+            intention_content = f.read()
+        old_is_available = """  @RequiresReadLock
+  fun isAvailable(): Boolean = isAvailable { true }
+
+  @RequiresReadLock
+  fun isAvailable(codeActionValidator: (CodeAction) -> Boolean): Boolean {
+    codeAction.disabled?.let { return false }
+
+    resolveCodeAction()
+
+    val workspaceEdit = codeAction.edit
+    if (!uriToDocumentMapInitialized) {
+      uriToDocumentMap = if (workspaceEdit != null) getUriToDocumentMap(workspaceEdit) else emptyMap()
+      uriToDocumentMapInitialized = true
+    }
+
+    return uriToDocumentMap != null &&
+           (workspaceEdit != null || codeAction.command != null) &&
+           codeActionValidator(codeAction)
+  }"""
+        new_is_available = """  @RequiresReadLock
+  fun isAvailable(): Boolean {
+    codeAction.disabled?.let { return false }
+
+    resolveCodeAction()
+
+    val workspaceEdit = codeAction.edit
+    if (workspaceEdit?.changes?.isNotEmpty() == true && workspaceEdit.documentChanges?.isNotEmpty() == true) return false
+
+    if (!uriToDocumentMapInitialized) {
+      uriToDocumentMap = if (workspaceEdit != null) getUriToDocumentMap(workspaceEdit) else emptyMap()
+      uriToDocumentMapInitialized = true
+    }
+
+    return uriToDocumentMap != null &&
+           (workspaceEdit != null || codeAction.command != null)
+  }"""
+        if old_is_available in intention_content:
+            intention_content = intention_content.replace(old_is_available, new_is_available)
+            with open(intention_action_path, "w", encoding="utf-8") as f:
+                f.write(intention_content)
+
+    # 17. Backport IJPL-249183 (752ad55221cc): workspace/willRenameFiles support.
+    # Can be simplified once the intellij-community sync source includes 752ad55221cc and
+    # pluginSinceBuild >= 263 (keep the 10s timeout adjustment and trailing-slash directory glob fix
+    # until resolved upstream).
+    def replace_or_fail(content, marker, old, new, description):
+        if marker in content:
+            return content, False
+        if old not in content:
+            raise RuntimeError(
+                f"patch.py step 17 ({description}): expected anchor not found and patch marker is absent; "
+                "upstream platform-lsp sources may have changed."
+            )
+        return content.replace(old, new, 1), True
+
+    # 17a. Register LspRefactoringEventListener and 253-262 fallback extensions in dart-lsp-impl.xml
+    if os.path.exists(xml_path):
+        with open(xml_path, "r", encoding="utf-8") as f:
+            xml_content = f.read()
+        xml_modified = False
+        rename_handler_anchor = (
+            '    <renameHandler implementation="com.intellij.platform.dartlsp.impl.features.rename.LspRenameHandler" order="last"/>'
+        )
+        fallback_extensions = (
+            '    <renamePsiElementProcessor implementation="com.intellij.platform.dartlsp.impl.platformListeners.LspRenameEventDataFallback" order="last"/>\n'
+            '    <moveFileHandler implementation="com.intellij.platform.dartlsp.impl.platformListeners.LspMoveEventDataFallback" order="last"/>'
+        )
+        xml_content, changed = replace_or_fail(
+            xml_content,
+            "LspRenameEventDataFallback",
+            rename_handler_anchor,
+            rename_handler_anchor + "\n" + fallback_extensions,
+            "17a dart-lsp-impl.xml fallback extensions",
+        )
+        xml_modified = xml_modified or changed
+        listener_anchor = (
+            '    <listener topic="com.intellij.openapi.fileEditor.FileEditorManagerListener"\n'
+            '              class="com.intellij.platform.dartlsp.impl.platformListeners.LspFileEditorManagerListener"/>'
+        )
+        refactoring_listener = (
+            '    <listener topic="com.intellij.refactoring.listeners.RefactoringEventListener"\n'
+            '              class="com.intellij.platform.dartlsp.impl.platformListeners.LspRefactoringEventListener"/>'
+        )
+        xml_content, changed = replace_or_fail(
+            xml_content,
+            "LspRefactoringEventListener",
+            listener_anchor,
+            listener_anchor + "\n" + refactoring_listener,
+            "17a dart-lsp-impl.xml RefactoringEventListener",
+        )
+        xml_modified = xml_modified or changed
+        if xml_modified:
+            with open(xml_path, "w", encoding="utf-8") as f:
+                f.write(xml_content)
+
+    # 17b. Expose getFilePath and advertise workspace.fileOperations.willRename in LspServerDescriptor.kt
+    descriptor_path = os.path.join(
+        base_dir,
+        "third_party/thirdPartySrc/platform-lsp/src/com/intellij/platform/dartlsp/api/LspServerDescriptor.kt"
+    )
+    if os.path.exists(descriptor_path):
+        with open(descriptor_path, "r", encoding="utf-8") as f:
+            descriptor_content = f.read()
+        modified = False
+        file_ops_import = "import org.eclipse.lsp4j.FileOperationsWorkspaceCapabilities"
+        descriptor_content, changed = replace_or_fail(
+            descriptor_content,
+            file_ops_import,
+            "import org.eclipse.lsp4j.FailureHandlingKind\n",
+            f"import org.eclipse.lsp4j.FailureHandlingKind\n{file_ops_import}\n",
+            "17b LspServerDescriptor.kt FileOperationsWorkspaceCapabilities import",
+        )
+        modified = modified or changed
+        old_get_file_path = "  protected open fun getFilePath(file: VirtualFile): String = file.path"
+        new_get_file_path = "  @ApiStatus.Internal\n  open fun getFilePath(file: VirtualFile): String = file.path"
+        descriptor_content, changed = replace_or_fail(
+            descriptor_content,
+            new_get_file_path,
+            old_get_file_path,
+            new_get_file_path,
+            "17b LspServerDescriptor.kt getFilePath visibility",
+        )
+        modified = modified or changed
+        old_symbol_caps = """        symbol = SymbolCapabilities(true).apply {
+          symbolKind = SymbolKindCapabilities().apply {
+            valueSet = lspCustomization.symbolKindCustomizer.supportedKinds
+          }
+        }
+      }"""
+        new_symbol_caps = """        symbol = SymbolCapabilities(true).apply {
+          symbolKind = SymbolKindCapabilities().apply {
+            valueSet = lspCustomization.symbolKindCustomizer.supportedKinds
+          }
+        }
+        fileOperations = FileOperationsWorkspaceCapabilities().apply {
+          dynamicRegistration = true
+          willRename = true
+        }
+      }"""
+        descriptor_content, changed = replace_or_fail(
+            descriptor_content,
+            "FileOperationsWorkspaceCapabilities()",
+            old_symbol_caps,
+            new_symbol_caps,
+            "17b LspServerDescriptor.kt fileOperations client capabilities",
+        )
+        modified = modified or changed
+        if modified:
+            with open(descriptor_path, "w", encoding="utf-8") as f:
+                f.write(descriptor_content)
+
+    # 17c. Pass InitializeParams alongside InitializeResult in Lsp4jServerConnector.kt
+    if os.path.exists(connector_path):
+        with open(connector_path, "r", encoding="utf-8") as f:
+            connector_content = f.read()
+        modified = False
+        init_params_import = "import org.eclipse.lsp4j.InitializeParams"
+        connector_content, changed = replace_or_fail(
+            connector_content,
+            init_params_import,
+            "import org.eclipse.lsp4j.InitializeResult\n",
+            f"{init_params_import}\nimport org.eclipse.lsp4j.InitializeResult\n",
+            "17c Lsp4jServerConnector.kt InitializeParams import",
+        )
+        modified = modified or changed
+        old_connect_sig = "  internal fun connect(onSuccess: (InitializeResult) -> Unit) {"
+        new_connect_sig = "  internal fun connect(onSuccess: (InitializeParams, InitializeResult) -> Unit) {"
+        connector_content, changed = replace_or_fail(
+            connector_content,
+            new_connect_sig,
+            old_connect_sig,
+            new_connect_sig,
+            "17c Lsp4jServerConnector.kt connect signature",
+        )
+        modified = modified or changed
+        old_init_server = """  private fun initializeServer(onSuccess: (InitializeResult) -> Unit) {
+    logger.debug("$descriptor: initializing LSP server")
+
+    var error: Throwable? = null
+    val countDownLatch = CountDownLatch(1)
+
+    lsp4jServer.initialize(descriptor.createInitializeParams())
+      .whenComplete { result: InitializeResult?, th: Throwable? ->
+        if (result != null) {
+          lsp4jServer.initialized(InitializedParams())
+          onSuccess(result)"""
+        new_init_server = """  private fun initializeServer(onSuccess: (InitializeParams, InitializeResult) -> Unit) {
+    logger.debug("$descriptor: initializing LSP server")
+
+    var error: Throwable? = null
+    val countDownLatch = CountDownLatch(1)
+
+    val initializeParams = descriptor.createInitializeParams()
+
+    lsp4jServer.initialize(initializeParams)
+      .whenComplete { result: InitializeResult?, th: Throwable? ->
+        if (result != null) {
+          lsp4jServer.initialized(InitializedParams())
+          onSuccess(initializeParams, result)"""
+        connector_content, changed = replace_or_fail(
+            connector_content,
+            "onSuccess(initializeParams, result)",
+            old_init_server,
+            new_init_server,
+            "17c Lsp4jServerConnector.kt initializeServer",
+        )
+        modified = modified or changed
+        if modified:
+            with open(connector_path, "w", encoding="utf-8") as f:
+                f.write(connector_content)
+
+    # 17d. Store effective clientCapabilities on LspServerImpl.kt
+    if os.path.exists(lsp_server_impl_path):
+        with open(lsp_server_impl_path, "r", encoding="utf-8") as f:
+            server_content = f.read()
+        modified = False
+        client_caps_import = "import org.eclipse.lsp4j.ClientCapabilities"
+        server_content, changed = replace_or_fail(
+            server_content,
+            client_caps_import,
+            "import org.eclipse.lsp4j.CodeLens\n",
+            f"{client_caps_import}\nimport org.eclipse.lsp4j.CodeLens\n",
+            "17d LspServerImpl.kt ClientCapabilities import",
+        )
+        modified = modified or changed
+        old_server_caps = "  internal val serverCapabilities: ServerCapabilities?"
+        new_server_caps = """  /**
+   * Holds the effective [ClientCapabilities] sent to the LSP server in [org.eclipse.lsp4j.InitializeParams].
+   *
+   * Unlike [LspServerDescriptor.clientCapabilities] or [LspServerDescriptor.createInitializeParams],
+   * this property guarantees the same instance across multiple reads.
+   *
+   * The value is `null` before the server initializes.
+   */
+  internal var clientCapabilities: ClientCapabilities? = null
+    private set
+
+  internal val serverCapabilities: ServerCapabilities?"""
+        server_content, changed = replace_or_fail(
+            server_content,
+            "var clientCapabilities: ClientCapabilities?",
+            old_server_caps,
+            new_server_caps,
+            "17d LspServerImpl.kt clientCapabilities field",
+        )
+        modified = modified or changed
+        old_connect_call = """          lsp4jServerConnector.connect { initializeResult ->
+            this.initializeResult = initializeResult"""
+        new_connect_call = """          lsp4jServerConnector.connect { initializeParams, initializeResult ->
+            this.initializeResult = initializeResult
+            this.clientCapabilities = initializeParams.capabilities"""
+        server_content, changed = replace_or_fail(
+            server_content,
+            "this.clientCapabilities = initializeParams.capabilities",
+            old_connect_call,
+            new_connect_call,
+            "17d LspServerImpl.kt store clientCapabilities on connect",
+        )
+        modified = modified or changed
+        if modified:
+            with open(lsp_server_impl_path, "w", encoding="utf-8") as f:
+                f.write(server_content)
+
+    # 17e. Register workspace/willRenameFiles dynamic capability in LspDynamicCapabilities.kt
+    dynamic_caps_path = os.path.join(
+        base_dir,
+        "third_party/thirdPartySrc/platform-lsp/src/com/intellij/platform/dartlsp/impl/LspDynamicCapabilities.kt"
+    )
+    if os.path.exists(dynamic_caps_path):
+        with open(dynamic_caps_path, "r", encoding="utf-8") as f:
+            dyn_content = f.read()
+        modified = False
+        file_op_options_import = "import org.eclipse.lsp4j.FileOperationOptions"
+        dyn_content, changed = replace_or_fail(
+            dyn_content,
+            file_op_options_import,
+            "import org.eclipse.lsp4j.ExecuteCommandRegistrationOptions\n",
+            f"import org.eclipse.lsp4j.ExecuteCommandRegistrationOptions\n{file_op_options_import}\n",
+            "17e LspDynamicCapabilities.kt FileOperationOptions import",
+        )
+        modified = modified or changed
+        symbol_reg = '    val symbol = registration("workspace/symbol", WorkspaceSymbolRegistrationOptions::class.java)'
+        will_rename_reg = '    val willRenameFiles = registration("workspace/willRenameFiles", FileOperationOptions::class.java)'
+        dyn_content, changed = replace_or_fail(
+            dyn_content,
+            "val willRenameFiles =",
+            symbol_reg,
+            f"{symbol_reg}\n{will_rename_reg}",
+            "17e LspDynamicCapabilities.kt willRenameFiles registration",
+        )
+        modified = modified or changed
+        if modified:
+            with open(dynamic_caps_path, "w", encoding="utf-8") as f:
+                f.write(dyn_content)
+
+    # 17f. Add pathMatchesFileOperationFilter (with trailing-slash folder glob fix) to LspGlobMatcher.kt
+    glob_matcher_path = os.path.join(
+        base_dir,
+        "third_party/thirdPartySrc/platform-lsp/src/com/intellij/platform/dartlsp/impl/LspGlobMatcher.kt"
+    )
+    if os.path.exists(glob_matcher_path):
+        with open(glob_matcher_path, "r", encoding="utf-8") as f:
+            glob_content = f.read()
+        modified = False
+        if "fun pathMatchesFileOperationFilter(" not in glob_content:
+            glob_content = """package com.intellij.platform.dartlsp.impl
+
+import com.intellij.openapi.util.getPathMatcher
+import org.eclipse.lsp4j.FileOperationFilter
+import org.eclipse.lsp4j.FileOperationPatternKind
+import java.nio.file.InvalidPathException
+import java.nio.file.Path
+import java.nio.file.PathMatcher
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+internal class LspGlobMatcher {
+  private val patternToPathMatcherCache: MutableMap<String, PathMatcher> = ConcurrentHashMap()
+
+  fun pathMatches(path: String, isDirectory: Boolean, globPattern: String, basePath: String?): Boolean {
+    val pathToMatch = when {
+      basePath == null -> path
+      path == basePath -> ""
+      path.startsWith("$basePath/") -> path.substring(basePath.length + 1)
+      else -> return false // base URI doesn't match this path
+    }
+
+    if (isDirectory) {
+      // Any directory may contain files that match the glob pattern.
+      // Per-file events are not generated, so we need to inform the server about all directory events.
+      return true
+    }
+
+    val pathMatcher = patternToPathMatcherCache.getOrPut(globPattern) { getPathMatcher(globPattern) }
+    return pathMatcher.matches(Path.of(pathToMatch))
+  }
+
+  /**
+   * @param path file path as seen by server; to get a file path, use [com.intellij.platform.dartlsp.api.LspServerDescriptor.getFilePath]
+   */
+  fun pathMatchesFileOperationFilter(
+    path: String,
+    uriScheme: String,
+    isDirectory: Boolean,
+    filter: FileOperationFilter,
+  ): Boolean {
+    if (filter.scheme != null && !filter.scheme.equals(uriScheme, ignoreCase = true)) return false
+
+    val pattern = filter.pattern ?: return false
+    when (pattern.matches) {
+      null -> {}
+      FileOperationPatternKind.File -> if (isDirectory) return false
+      FileOperationPatternKind.Folder -> if (!isDirectory) return false
+      else -> return false
+    }
+
+    val rawGlobPattern = pattern.glob ?: return false
+    // Dart patch (IJPL-249183): trim trailing slashes on directory globs (such as Dart's "**/" folder filter),
+    // because getPathMatcher("**/") compiles to "glob:{**/,}" while Path.of(path) strips trailing slashes.
+    val globPattern = if (isDirectory && rawGlobPattern.length > 1) rawGlobPattern.trimEnd('/') else rawGlobPattern
+    val ignoreCase = pattern.options?.ignoreCase == true
+    val glob = if (ignoreCase) globPattern.lowercase(Locale.ROOT) else globPattern
+    val pathToMatch = if (ignoreCase) path.lowercase(Locale.ROOT) else path
+    val pathMatcher = patternToPathMatcherCache.getOrPut(glob) { getPathMatcher(glob) }
+    return try {
+      pathMatcher.matches(Path.of(pathToMatch))
+    }
+    catch (_: InvalidPathException) {
+      false
+    }
+  }
+}
+"""
+            modified = True
+        else:
+            glob_content, changed = replace_or_fail(
+                glob_content,
+                "rawGlobPattern.trimEnd('/')",
+                "    val globPattern = pattern.glob ?: return false\n",
+                """    val rawGlobPattern = pattern.glob ?: return false
+    // Dart patch (IJPL-249183): trim trailing slashes on directory globs (such as Dart's "**/" folder filter),
+    // because getPathMatcher("**/") compiles to "glob:{**/,}" while Path.of(path) strips trailing slashes.
+    val globPattern = if (isDirectory && rawGlobPattern.length > 1) rawGlobPattern.trimEnd('/') else rawGlobPattern
+""",
+                "17f LspGlobMatcher.kt trailing-slash directory glob fix",
+            )
+            modified = modified or changed
+        if modified:
+            with open(glob_matcher_path, "w", encoding="utf-8") as f:
+                f.write(glob_content)
+
+    # 17g. Write or patch LspRefactoringEventListener.kt (with 253-262 RefactoringEventData fallbacks)
+    refactoring_listener_path = os.path.join(
+        base_dir,
+        "third_party/thirdPartySrc/platform-lsp/src/com/intellij/platform/dartlsp/impl/platformListeners/LspRefactoringEventListener.kt"
+    )
+    refactoring_listener_content = """// Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
+package com.intellij.platform.dartlsp.impl.platformListeners
+
+import com.intellij.openapi.project.DumbAware
+import com.intellij.openapi.project.Project
+import com.intellij.platform.dartlsp.impl.features.workspaceFileOperations.LspWillRenameFilesHandler
+import com.intellij.psi.PsiDirectory
+import com.intellij.psi.PsiElement
+import com.intellij.psi.PsiFile
+import com.intellij.psi.PsiFileSystemItem
+import com.intellij.refactoring.listeners.RefactoringEventData
+import com.intellij.refactoring.listeners.RefactoringEventListener
+import com.intellij.refactoring.move.moveFilesOrDirectories.MoveFileHandler
+import com.intellij.refactoring.rename.RenamePsiElementProcessor
+import com.intellij.refactoring.rename.RenamePsiElementProcessorBase
+import com.intellij.usageView.UsageInfo
+import com.intellij.util.containers.MultiMap
+
+/** The ID of the refactoring in [com.intellij.refactoring.rename.RenameProcessor]. */
+internal const val RENAME_REFACTORING_ID = "refactoring.rename"
+
+/** The ID of the refactoring in [com.intellij.refactoring.move.moveFilesOrDirectories.MoveFilesOrDirectoriesProcessor]. */
+internal const val MOVE_REFACTORING_ID = "refactoring.move"
+
+internal class LspRefactoringEventListener(private val project: Project) : RefactoringEventListener {
+  override fun refactoringStarted(refactoringId: String, beforeData: RefactoringEventData?) {
+    if (beforeData == null) return
+    if (refactoringId == RENAME_REFACTORING_ID || refactoringId == MOVE_REFACTORING_ID) {
+      LspWillRenameFilesHandler.renameOrMoveRefactoringStarted(project, refactoringId, beforeData)
+    }
+  }
+
+  override fun refactoringDone(refactoringId: String, afterData: RefactoringEventData?) {
+    if (refactoringId == RENAME_REFACTORING_ID || refactoringId == MOVE_REFACTORING_ID) {
+      LspWillRenameFilesHandler.renameOrMoveRefactoringDone(project, refactoringId, afterData)
+    }
+  }
+}
+
+/**
+ * Dart patch (IJPL-249183): compatibility fallback for IntelliJ 2025.3-2026.2 (`pluginSinceBuild < 263`),
+ * where `RefactoringEventData.RENAMES_KEY` does not yet exist.
+ *
+ * Inactive when `RefactoringEventData.RENAMES_KEY` is present at runtime (2026.3+).
+ * Implements [RenamePsiElementProcessorBase.DefaultRenamePsiElementProcessor] with `order="last"` so
+ * platform default-processor checks behave identically for directories and files without a custom processor.
+ */
+internal class LspRenameEventDataFallback :
+  RenamePsiElementProcessor(),
+  RenamePsiElementProcessorBase.DefaultRenamePsiElementProcessor,
+  DumbAware {
+
+  override fun canProcessElement(element: PsiElement): Boolean {
+    if (LspWillRenameFilesHandler.hasPlatformRenamesKey) return false
+    if (element !is PsiFileSystemItem) return false
+    val virtualFile = element.virtualFile ?: return false
+    return LspWillRenameFilesHandler.hasWillRenameCapableServerForFile(element.project, virtualFile)
+  }
+
+  override fun prepareRenaming(element: PsiElement, newName: String, allRenames: MutableMap<PsiElement, String>) {
+    if (!LspWillRenameFilesHandler.hasPlatformRenamesKey) {
+      LspWillRenameFilesHandler.recordFallbackRename(element, allRenames)
+    }
+  }
+}
+
+/**
+ * Dart patch (IJPL-249183): compatibility fallback for IntelliJ 2025.3-2026.2 (`pluginSinceBuild < 263`),
+ * where `RefactoringEventData.TARGET_ELEMENT_KEY` does not yet exist.
+ *
+ * [canProcessElement] always returns `false` so [MoveFileHandler.forElement] never selects this handler;
+ * [MoveFileHandler.detectConflicts] invokes all registered handlers regardless of [canProcessElement].
+ */
+internal class LspMoveEventDataFallback : MoveFileHandler() {
+  override fun canProcessElement(element: PsiFile?): Boolean = false
+
+  override fun prepareMovedFile(file: PsiFile?, moveDestination: PsiDirectory?, oldToNewMap: MutableMap<PsiElement, PsiElement>?) {}
+
+  override fun findUsages(
+    psiFile: PsiFile,
+    newParent: PsiDirectory,
+    searchInComments: Boolean,
+    searchInNonJavaFiles: Boolean,
+  ): List<UsageInfo>? = null
+
+  override fun retargetUsages(usageInfos: List<UsageInfo>, oldToNewMap: Map<PsiElement, PsiElement>) {}
+
+  override fun updateMovedFile(file: PsiFile?) {}
+
+  override fun detectConflicts(
+    conflicts: MultiMap<PsiElement, String>?,
+    elementsToMove: Array<out PsiElement>?,
+    usages: Array<out UsageInfo>?,
+    targetDirectory: PsiDirectory?,
+  ) {
+    if (LspWillRenameFilesHandler.hasPlatformTargetElementKey) return
+    if (elementsToMove == null || targetDirectory == null) return
+    if (!LspWillRenameFilesHandler.hasWillRenameCapableServer(targetDirectory.project)) return
+    LspWillRenameFilesHandler.recordFallbackMove(elementsToMove, targetDirectory)
+  }
+}
+"""
+    existing_listener_content = None
+    if os.path.exists(refactoring_listener_path):
+        with open(refactoring_listener_path, "r", encoding="utf-8") as f:
+            existing_listener_content = f.read()
+        if "Dart patch (IJPL-249183)" not in existing_listener_content:
+            raise RuntimeError(
+                "patch.py step 17g: LspRefactoringEventListener.kt already exists without Dart patch marker; "
+                "reconcile/retire step 17 instead of overwriting upstream."
+            )
+    if existing_listener_content != refactoring_listener_content:
+        os.makedirs(os.path.dirname(refactoring_listener_path), exist_ok=True)
+        with open(refactoring_listener_path, "w", encoding="utf-8") as f:
+            f.write(refactoring_listener_content)
+
+    # 17h. Write or patch LspWillRenameFilesHandler.kt (backported from IJPL-249183 / 752ad55221cc
+    # with 10s timeout and 253-262 RefactoringEventData compatibility)
+    will_rename_handler_path = os.path.join(
+        base_dir,
+        "third_party/thirdPartySrc/platform-lsp/src/com/intellij/platform/dartlsp/impl/features/workspaceFileOperations/LspWillRenameFilesHandler.kt"
+    )
+    will_rename_handler_content = """// Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
+package com.intellij.platform.dartlsp.impl.features.workspaceFileOperations
+
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ex.ApplicationManagerEx
+import com.intellij.openapi.application.readAction
+import com.intellij.openapi.diagnostic.ControlFlowException
+import com.intellij.openapi.diagnostic.fileLogger
+import com.intellij.openapi.progress.runBlockingCancellable
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Key
+import com.intellij.openapi.vfs.VfsUtilCore
+import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.vfs.newvfs.impl.FakeVirtualFile
+import com.intellij.platform.dartlsp.api.LspBundle
+import com.intellij.platform.dartlsp.impl.LspDynamicCapabilities
+import com.intellij.platform.dartlsp.impl.LspServerImpl
+import com.intellij.platform.dartlsp.impl.LspServerManagerImpl
+import com.intellij.platform.dartlsp.impl.platformListeners.MOVE_REFACTORING_ID
+import com.intellij.platform.dartlsp.impl.platformListeners.RENAME_REFACTORING_ID
+import com.intellij.platform.dartlsp.impl.util.LspWorkspaceEditApplier
+import com.intellij.psi.PsiDirectory
+import com.intellij.psi.PsiElement
+import com.intellij.psi.PsiFile
+import com.intellij.psi.PsiFileSystemItem
+import com.intellij.refactoring.listeners.RefactoringEventData
+import com.intellij.util.concurrency.annotations.RequiresBackgroundThread
+import com.intellij.util.concurrency.annotations.RequiresEdt
+import com.intellij.util.io.URLUtil
+import java.lang.ref.WeakReference
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.withTimeoutOrNull
+import org.eclipse.lsp4j.FileOperationFilter
+import org.eclipse.lsp4j.FileRename
+import org.eclipse.lsp4j.RenameFilesParams
+import org.eclipse.lsp4j.WorkspaceEdit
+import kotlin.time.Duration.Companion.milliseconds
+
+private val LOG = fileLogger()
+
+// The spec allows a client to drop a response that takes too long.
+// Dart patch (IJPL-249183): use a 10s timeout (instead of upstream's 1000ms) to accommodate
+// Dart Analysis Server cross-package import resolution; users can still click "Skip" in the progress dialog.
+private val WILL_RENAME_FILES_TIMEOUT = 10_000.milliseconds
+
+internal object LspWillRenameFilesHandler {
+  // Dart patch (IJPL-249183): RefactoringEventData.RENAMES_KEY and TARGET_ELEMENT_KEY were added in
+  // IntelliJ 2026.3. Resolve them reflectively when running on 263+, and fall back to pre-refactoring
+  // listeners (LspRenameEventDataFallback / LspMoveEventDataFallback) on 2025.3-2026.2.
+  @Suppress("UNCHECKED_CAST")
+  private val RENAMES_KEY: Key<Map<PsiElement, String>>? = runCatching {
+    RefactoringEventData::class.java.getField("RENAMES_KEY").get(null) as? Key<Map<PsiElement, String>>
+  }.getOrNull()
+
+  @Suppress("UNCHECKED_CAST")
+  private val TARGET_ELEMENT_KEY: Key<PsiElement>? = runCatching {
+    RefactoringEventData::class.java.getField("TARGET_ELEMENT_KEY").get(null) as? Key<PsiElement>
+  }.getOrNull()
+
+  internal val hasPlatformRenamesKey: Boolean
+    get() = RENAMES_KEY != null
+
+  internal val hasPlatformTargetElementKey: Boolean
+    get() = TARGET_ELEMENT_KEY != null
+
+  private const val MAX_FALLBACK_ENTRIES = 16
+  private val fallbackLock = Any()
+  private val capturedRenames = ArrayDeque<CapturedRename>()
+  private val capturedMoves = ArrayDeque<CapturedMove>()
+
+  private class CapturedRename(
+    val projectRef: WeakReference<Project>,
+    val primaryElementRef: WeakReference<PsiElement>,
+    val allRenamesRef: WeakReference<Map<PsiElement, String>>,
+  )
+
+  private class CapturedMove(
+    val projectRef: WeakReference<Project>,
+    val elementsRef: WeakReference<Array<out PsiElement>>,
+    val targetDirRef: WeakReference<PsiDirectory>,
+  )
+
+  internal fun hasWillRenameCapableServer(project: Project): Boolean {
+    if (project.isDisposed) return false
+    return LspServerManagerImpl.getInstanceImpl(project).getAllRunningServers()
+      .any { it.clientCapabilities?.workspace?.fileOperations?.willRename == true }
+  }
+
+  internal fun hasWillRenameCapableServerForFile(project: Project, fileOrDir: VirtualFile): Boolean {
+    if (project.isDisposed) return false
+    return LspServerManagerImpl.getInstanceImpl(project).getAllRunningServers()
+      .any { server ->
+        server.clientCapabilities?.workspace?.fileOperations?.willRename == true &&
+        server.descriptor.roots.any { root -> VfsUtilCore.isAncestor(root, fileOrDir, false) }
+      }
+  }
+
+  internal fun recordFallbackRename(primaryElement: PsiElement, allRenames: Map<PsiElement, String>) {
+    synchronized(fallbackLock) {
+      pruneFallbackEntriesLocked()
+      capturedRenames.removeAll { it.allRenamesRef.get() === allRenames }
+      capturedRenames.addFirst(
+        CapturedRename(WeakReference(primaryElement.project), WeakReference(primaryElement), WeakReference(allRenames))
+      )
+      while (capturedRenames.size > MAX_FALLBACK_ENTRIES) {
+        capturedRenames.removeLast()
+      }
+    }
+  }
+
+  internal fun recordFallbackMove(elementsToMove: Array<out PsiElement>, targetDirectory: PsiDirectory) {
+    synchronized(fallbackLock) {
+      pruneFallbackEntriesLocked()
+      capturedMoves.removeAll { it.elementsRef.get() === elementsToMove }
+      capturedMoves.addFirst(
+        CapturedMove(WeakReference(targetDirectory.project), WeakReference(elementsToMove), WeakReference(targetDirectory))
+      )
+      while (capturedMoves.size > MAX_FALLBACK_ENTRIES) {
+        capturedMoves.removeLast()
+      }
+    }
+  }
+
+  internal fun renameOrMoveRefactoringDone(project: Project, refactoringId: String, afterData: RefactoringEventData?) {
+    if (RENAMES_KEY != null && TARGET_ELEMENT_KEY != null) return
+    val element = afterData?.getUserData(RefactoringEventData.PSI_ELEMENT_KEY)
+    synchronized(fallbackLock) {
+      pruneFallbackEntriesLocked()
+      when (refactoringId) {
+        RENAME_REFACTORING_ID -> if (element != null) {
+          capturedRenames.removeAll { entry ->
+            entry.projectRef.get() == project &&
+            (entry.primaryElementRef.get() == element || entry.allRenamesRef.get()?.containsKey(element) == true)
+          }
+        }
+        MOVE_REFACTORING_ID -> if (element != null) {
+          val index = capturedMoves.indexOfFirst { it.projectRef.get() == project && it.targetDirRef.get() == element }
+          if (index >= 0) capturedMoves.removeAt(index)
+        }
+      }
+    }
+  }
+
+  private fun pruneFallbackEntriesLocked() {
+    capturedRenames.removeAll { it.projectRef.get()?.isDisposed != false || it.allRenamesRef.get() == null }
+    capturedMoves.removeAll {
+      it.projectRef.get()?.isDisposed != false || it.elementsRef.get() == null || it.targetDirRef.get() == null
+    }
+  }
+
+  private fun findFallbackRename(project: Project, primaryElement: PsiElement?): Map<PsiElement, String>? {
+    if (primaryElement == null) return null
+    synchronized(fallbackLock) {
+      pruneFallbackEntriesLocked()
+      val match = capturedRenames.firstOrNull { entry ->
+        val map = entry.allRenamesRef.get() ?: return@firstOrNull false
+        entry.projectRef.get() == project && (entry.primaryElementRef.get() == primaryElement || map.containsKey(primaryElement))
+      }
+      return match?.allRenamesRef?.get()?.let { LinkedHashMap(it) }
+    }
+  }
+
+  private fun findFallbackMoveTarget(project: Project, elements: Array<out PsiElement>): PsiDirectory? {
+    synchronized(fallbackLock) {
+      pruneFallbackEntriesLocked()
+      val match = capturedMoves.firstOrNull { entry ->
+        val capturedElements = entry.elementsRef.get() ?: return@firstOrNull false
+        entry.projectRef.get() == project && (capturedElements === elements || capturedElements.contentEquals(elements))
+      }
+      return match?.targetDirRef?.get()
+    }
+  }
+
+  /**
+   * Sends the
+   * [workspace/willRenameFiles](https://microsoft.github.io/language-server-protocol/specification/#workspace_willRenameFiles)
+   * request before a Rename or Move refactoring changes the files, and applies the edits from the servers in the command of the refactoring.
+   */
+  internal fun renameOrMoveRefactoringStarted(
+    project: Project,
+    refactoringId: String,
+    beforeData: RefactoringEventData,
+    renamesKey: Key<Map<PsiElement, String>>? = RENAMES_KEY,
+    targetElementKey: Key<PsiElement>? = TARGET_ELEMENT_KEY,
+  ) {
+    val lspServers = LspServerManagerImpl.getInstanceImpl(project).getAllRunningServers()
+      .filter { it.clientCapabilities?.workspace?.fileOperations?.willRename == true }
+    if (lspServers.isEmpty()) return
+
+    val application = ApplicationManager.getApplication()
+    if (!application.isDispatchThread || application.isWriteAccessAllowed) {
+      LOG.warn("Skipping workspace/willRenameFiles for '$refactoringId': the event came " +
+               "${if (application.isDispatchThread) "on the EDT" else "off the EDT"}, " +
+               "${if (application.isWriteAccessAllowed) "inside" else "outside"} a write action. " +
+               "Expected: EDT outside a write action.")
+      return
+    }
+
+    val plannedRenames = when (refactoringId) {
+      RENAME_REFACTORING_ID -> getPlannedRenamesFromRenameRefactoring(project, beforeData, renamesKey)
+      MOVE_REFACTORING_ID -> getPlannedRenamesFromMoveRefactoring(project, beforeData, targetElementKey)
+      else -> emptyList()
+    }
+    if (plannedRenames.isEmpty()) return
+
+    try {
+      sendWillRenameFilesRequestsAndApplyEdits(project, lspServers, plannedRenames)
+    }
+    catch (e: Throwable) {
+      if (e is CancellationException || e is ControlFlowException) throw e
+      LOG.error(e)
+    }
+  }
+
+  private fun getPlannedRenamesFromRenameRefactoring(
+    project: Project,
+    beforeData: RefactoringEventData,
+    renamesKey: Key<Map<PsiElement, String>>?,
+  ): List<LspPlannedRename> {
+    val renames = (if (renamesKey != null) {
+      beforeData.getUserData(renamesKey)
+    }
+    else {
+      findFallbackRename(project, beforeData.getUserData(RefactoringEventData.PSI_ELEMENT_KEY))
+    }) ?: return emptyList()
+    return renames.mapNotNull { (element, newName) ->
+      if (element !is PsiFileSystemItem || !element.isValid || element.name == newName) return@mapNotNull null
+      val parentDir = element.parent as? PsiDirectory ?: return@mapNotNull null
+      createPlannedRename(element, parentDir, newName)
+    }
+  }
+
+  private fun getPlannedRenamesFromMoveRefactoring(
+    project: Project,
+    beforeData: RefactoringEventData,
+    targetElementKey: Key<PsiElement>?,
+  ): List<LspPlannedRename> {
+    val elements = beforeData.getUserData(RefactoringEventData.PSI_ELEMENT_ARRAY_KEY) ?: return emptyList()
+    val targetDir = (if (targetElementKey != null) {
+      beforeData.getUserData(targetElementKey) as? PsiDirectory
+    }
+    else {
+      findFallbackMoveTarget(project, elements)
+    }) ?: return emptyList()
+    return elements.mapNotNull { element ->
+      // the move skips an item that is already in the target, and a file whose name already exists there
+      if (element !is PsiFileSystemItem || !element.isValid || element.parent == targetDir) return@mapNotNull null
+      if (element is PsiFile && targetDir.findFile(element.name) != null) return@mapNotNull null
+      createPlannedRename(element, targetDir, element.name)
+    }
+  }
+
+  private fun createPlannedRename(fileSystemItem: PsiFileSystemItem, newParentDir: PsiDirectory, newName: String): LspPlannedRename? {
+    val fileOrDir = fileSystemItem.virtualFile
+    if (fileOrDir == null || !fileOrDir.isValid) return null
+    return LspPlannedRename(fileOrDir, newParentDir.virtualFile, newName)
+  }
+
+  private class LspPlannedRename(val fileOrDir: VirtualFile, val newParentDir: VirtualFile, val newName: String)
+
+  @RequiresEdt
+  private fun sendWillRenameFilesRequestsAndApplyEdits(
+    project: Project,
+    lspServers: List<LspServerImpl>,
+    plannedRenames: List<LspPlannedRename>,
+  ) {
+    val lspServerToFilters = lspServers
+      .mapNotNull { lspServer -> getWillRenameFilters(lspServer).takeIf { it.isNotEmpty() }?.let { lspServer to it } }
+    if (lspServerToFilters.isEmpty()) return
+
+    var workspaceEditAppliers = emptyList<LspWorkspaceEditApplier>()
+    val completed = ApplicationManagerEx.getApplicationEx().runProcessWithProgressSynchronously(
+      { workspaceEditAppliers = sendWillRenameFilesRequests(lspServerToFilters, plannedRenames) },
+      LspBundle.message("lsp.will.rename.files.progress.title"),
+      true,
+      true,
+      project,
+      null,
+      LspBundle.message("lsp.will.rename.files.skip"),
+    )
+
+    if (completed) {
+      workspaceEditAppliers.forEach { it.applyWorkspaceEdit() }
+    }
+  }
+
+  private fun getWillRenameFilters(lspServer: LspServerImpl): List<FileOperationFilter> {
+    val staticFilters = lspServer.serverCapabilities?.workspace?.fileOperations?.willRename?.filters.orEmpty()
+    val dynamicFilters = lspServer.dynamicCapabilities.getCapabilityRegistrationOptions(LspDynamicCapabilities.willRenameFiles)
+      .flatMap { it.filters.orEmpty() }
+    return staticFilters + dynamicFilters
+  }
+
+  @RequiresBackgroundThread
+  private fun sendWillRenameFilesRequests(
+    lspServerToFilters: List<Pair<LspServerImpl, List<FileOperationFilter>>>,
+    plannedRenames: List<LspPlannedRename>,
+  ): List<LspWorkspaceEditApplier> = runBlockingCancellable {
+    lspServerToFilters.map { (lspServer, filters) ->
+      async {
+        val serverPlannedRenames = filterPlannedRenames(lspServer, filters, plannedRenames)
+        if (serverPlannedRenames.isEmpty()) return@async null
+        val edit = sendWillRenameFilesRequest(lspServer, serverPlannedRenames) ?: return@async null
+        readAction { LspWorkspaceEditApplier.create(lspServer, edit) }
+      }
+    }.awaitAll().filterNotNull()
+  }
+
+  @RequiresBackgroundThread
+  private fun filterPlannedRenames(
+    lspServer: LspServerImpl,
+    filters: List<FileOperationFilter>,
+    plannedRenames: List<LspPlannedRename>,
+  ): List<LspPlannedRename> {
+    return plannedRenames.filter { plannedRename ->
+      val filePath = lspServer.descriptor.getFilePath(plannedRename.fileOrDir)
+      val uriScheme = plannedRename.fileOrDir.fileSystem.protocol
+      val isDirectory = plannedRename.fileOrDir.isDirectory
+
+      lspServer.descriptor.roots.any { root -> VfsUtilCore.isAncestor(root, plannedRename.fileOrDir, false) } &&
+      filters.any { lspServer.globMatcher.pathMatchesFileOperationFilter(filePath, uriScheme, isDirectory, it) }
+    }
+  }
+
+  private suspend fun sendWillRenameFilesRequest(lspServer: LspServerImpl, plannedRenames: List<LspPlannedRename>): WorkspaceEdit? {
+    val fileRenames = plannedRenames.map {
+      val oldUri = lspServer.descriptor.getFileUri(it.fileOrDir)
+      val newUri = lspServer.descriptor.getFileUri(LspRenameTargetFile(it.newParentDir, it.newName, it.fileOrDir.isDirectory))
+      FileRename(oldUri, newUri)
+    }
+    val params = RenameFilesParams(fileRenames)
+
+    return try {
+      withTimeoutOrNull(WILL_RENAME_FILES_TIMEOUT) {
+        lspServer.sendRequest { it.workspaceService.willRenameFiles(params) }
+      }
+    }
+    catch (e: CancellationException) {
+      throw e
+    }
+    catch (e: Exception) {
+      // a failed server must not cancel the requests to other servers
+      LOG.warn("${lspServer.descriptor}: workspace/willRenameFiles request failed", e)
+      null
+    }
+  }
+}
+
+/**
+ * The file or directory at the new location of a planned rename. It does not exist yet.
+ * It has the file system and the path of the real file after the rename,
+ * so [com.intellij.platform.dartlsp.api.LspServerDescriptor.getFileUri] and its overrides give the same URI for both.
+ */
+private class LspRenameTargetFile(
+  newParentDir: VirtualFile,
+  newName: String,
+  private val isDirectory: Boolean,
+) : FakeVirtualFile(newParentDir, newName) {
+
+  override fun getUrl(): String = fileSystem.protocol + URLUtil.SCHEME_SEPARATOR + path
+  override fun isDirectory(): Boolean = isDirectory
+  override fun isValid(): Boolean = true
+}
+"""
+    existing_handler_content = None
+    if os.path.exists(will_rename_handler_path):
+        with open(will_rename_handler_path, "r", encoding="utf-8") as f:
+            existing_handler_content = f.read()
+        if "Dart patch (IJPL-249183)" not in existing_handler_content:
+            raise RuntimeError(
+                "patch.py step 17h: LspWillRenameFilesHandler.kt already exists without Dart patch marker; "
+                "reconcile/retire step 17 instead of overwriting upstream."
+            )
+    if existing_handler_content != will_rename_handler_content:
+        os.makedirs(os.path.dirname(will_rename_handler_path), exist_ok=True)
+        with open(will_rename_handler_path, "w", encoding="utf-8") as f:
+            f.write(will_rename_handler_content)
+
+    # 18. Bounded Go to Implementation backport: IJPL-189562, 67f5675eadc535e5a1e524db1a1715fe68db8b88.
+    # Remove once the copied snapshot includes this feature. No downloads or snapshot refresh are needed.
+    apply_implementation_navigation_backport(base_dir)
+
     print("Patch applied successfully!")
+
+def apply_implementation_navigation_backport(base_dir):
+    platform = os.path.join(base_dir, "third_party/thirdPartySrc/platform-lsp")
+    source = "src/com/intellij/platform/dartlsp/"
+
+    def write_if_changed(relative, content):
+        path = os.path.join(platform, relative)
+        previous = None
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                previous = f.read()
+        if previous != content:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+
+    def insert_once(relative, marker, anchor, replacement):
+        path = os.path.join(platform, relative)
+        with open(path, encoding="utf-8") as f:
+            content = f.read()
+        if marker in content:
+            return
+        if content.count(anchor) != 1:
+            raise RuntimeError(f"IJPL-189562: expected exactly one anchor in {relative}")
+        write_if_changed(relative, content.replace(anchor, replacement))
+
+    backport_files = (
+        (source + "api/customization/LspGoToImplementationCustomizer.kt", IMPLEMENTATION_CUSTOMIZER, LEGACY_IMPLEMENTATION_CUSTOMIZER),
+        (source + "impl/features/navigation/LspGotoImplementation.kt", GOTO_IMPLEMENTATION, None),
+    )
+    # Check both files before writing either so an upstream collision cannot partially apply step #18.
+    for relative, _, legacy_content in backport_files:
+        path = os.path.join(platform, relative)
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                previous = f.read()
+            if IMPLEMENTATION_BACKPORT_MARKER not in previous.splitlines() and previous != legacy_content:
+                raise RuntimeError(f"IJPL-189562: {relative} already exists without the local backport marker. "
+                                   "Review step #18 before applying the backport; upstream may already provide this file.")
+    for relative, content, _ in backport_files:
+        write_if_changed(relative, content)
+    insert_once(source + "api/customization/LspCustomization.kt", "open val goToImplementationCustomizer:",
+                "  open val goToTypeDefinitionCustomizer: LspGoToTypeDefinitionCustomizer = LspGoToTypeDefinitionSupport()\n",
+                "  open val goToTypeDefinitionCustomizer: LspGoToTypeDefinitionCustomizer = LspGoToTypeDefinitionSupport()\n" + IMPLEMENTATION_CUSTOMIZATION)
+    insert_once(source + "impl/LspRequestExecutor.kt", "import org.eclipse.lsp4j.ImplementationParams\n",
+                "import org.eclipse.lsp4j.LocationLink\n",
+                "import org.eclipse.lsp4j.ImplementationParams\nimport org.eclipse.lsp4j.LocationLink\n")
+    insert_once(source + "impl/LspRequestExecutor.kt", "fun getImplementations(",
+                "  @RequiresBackgroundThread\n  internal fun getWorkspaceSymbolsCaching",
+                IMPLEMENTATION_REQUEST + "  @RequiresBackgroundThread\n  internal fun getWorkspaceSymbolsCaching")
+    insert_once(source + "impl/LspServerImpl.kt", "fun supportsGotoImplementation(",
+                "  internal fun supportsGotoTypeDefinition(): Boolean = serverCapabilities?.typeDefinitionProvider?.let { it.left ?: true } == true\n",
+                "  internal fun supportsGotoTypeDefinition(): Boolean = serverCapabilities?.typeDefinitionProvider?.let { it.left ?: true } == true\n" + IMPLEMENTATION_CAPABILITY)
+    insert_once("resources/dart-lsp-impl.xml", 'implementation="com.intellij.platform.dartlsp.impl.features.navigation.LspDefinitionsScopedSearcher"',
+                '    <uiDataRule implementation="com.intellij.platform.dartlsp.impl.features.usages.LspSearchTargetsRule"/>',
+                IMPLEMENTATION_EXTENSIONS + '    <uiDataRule implementation="com.intellij.platform.dartlsp.impl.features.usages.LspSearchTargetsRule"/>')
+
+
+# Adapted upstream file bodies/snippets, not a new download/copy framework.
+# Provenance: JetBrains/intellij-community 67f5675eadc535e5a1e524db1a1715fe68db8b88 (IJPL-189562):
+# platform/lsp/src/api/customization/LspGoToImplementationCustomizer.kt
+# platform/lsp-impl/src/impl/features/navigation/LspGotoImplementation.kt
+# platform/lsp-impl/src/impl/LspRequestExecutor.kt and resources/intellij.platform.lsp.impl.xml
+# Follow-ups: file icons (IJPL-254284 / 587b0c3e0d47c96021695be403124dcf85fb2094)
+# and action-context lookup (IJPL-15727 / 34a36be9bd6f95e660ce3f48f6a23b77729720e3).
+# Local adaptations: isolated dartlsp namespace, LspServer naming/open-file manager,
+# descriptor.findFileByUri instead of dynamicFiles, existing synchronous coordinate/request helpers.
+IMPLEMENTATION_BACKPORT_MARKER = "// Backported from 67f5675eadc535e5a1e524db1a1715fe68db8b88 (IJPL-189562)."
+LEGACY_IMPLEMENTATION_CUSTOMIZER = '''// Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
+package com.intellij.platform.dartlsp.api.customization
+
+sealed class LspGoToImplementationCustomizer
+
+open class LspGoToImplementationSupport : LspGoToImplementationCustomizer()
+
+object LspGoToImplementationDisabled : LspGoToImplementationCustomizer()
+'''
+IMPLEMENTATION_CUSTOMIZER = LEGACY_IMPLEMENTATION_CUSTOMIZER.replace(
+    "\n\nsealed class", f"\n\n{IMPLEMENTATION_BACKPORT_MARKER}\nsealed class", 1)
+
+IMPLEMENTATION_CUSTOMIZATION = '''
+  /**
+   * Customizes Go to Implementation (`textDocument/implementation`).
+   * Return [LspGoToImplementationDisabled] to disable this feature.
+   * Backported from IJPL-189562 (67f5675e); remove after the upstream sync includes it.
+   */
+  open val goToImplementationCustomizer: LspGoToImplementationCustomizer = LspGoToImplementationSupport()
+'''
+
+IMPLEMENTATION_REQUEST = '''  // Backported from IJPL-189562 (67f5675e); remove after the upstream sync includes it.
+  @RequiresReadLock
+  @RequiresBackgroundThread
+  internal fun getImplementations(file: VirtualFile, offset: Int): List<LocationLink> {
+    return documentMapping.withDocumentAtFileOffset(file, offset) { lspDocument, position ->
+      val params = ImplementationParams(lspDocument.id, position)
+      val lsp4jResponse = sendRequestSync { it.textDocumentService.implementation(params) }
+                          ?: return@withDocumentAtFileOffset emptyList()
+      val locationLinks = lsp4jResponse.map({ items -> items.map { it.toLocationLink() } }, { it })
+      locationLinks.map { documentMapping.findDocumentByUrl(it.targetUri)?.mapLocationLink(it) ?: it }.distinct()
+    } ?: emptyList()
+  }
+
+'''
+
+IMPLEMENTATION_CAPABILITY = '''
+  // Backported from IJPL-189562 (67f5675e); remove after the upstream sync includes it.
+  internal fun supportsGotoImplementation(file: VirtualFile): Boolean =
+    serverCapabilities?.implementationProvider?.let { it.left ?: true }
+    ?: hasDynamicCapabilityToHandleThisFile(file, LspDynamicCapabilities.implementation)
+'''
+
+IMPLEMENTATION_EXTENSIONS = '''    <!-- IJPL-189562 (67f5675e): remove this backport after the upstream sync includes it. -->
+    <pom.declarationSearcher implementation="com.intellij.platform.dartlsp.impl.features.navigation.LspImplementationDeclarationSearcher"/>
+    <definitionsScopedSearch implementation="com.intellij.platform.dartlsp.impl.features.navigation.LspDefinitionsScopedSearcher"/>
+'''
+
+GOTO_IMPLEMENTATION = '''// Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
+package com.intellij.platform.dartlsp.impl.features.navigation
+
+import com.intellij.codeInsight.navigation.actions.GotoImplementationAction
+import com.intellij.ide.util.PsiNavigationSupport
+import com.intellij.injected.editor.VirtualFileWindow
+import com.intellij.openapi.actionSystem.IdeActions
+import com.intellij.openapi.actionSystem.ex.ActionUtil
+import com.intellij.openapi.application.QueryExecutorBase
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.util.TextRange
+import com.intellij.platform.dartlsp.api.customization.LspGoToImplementationSupport
+import com.intellij.platform.dartlsp.impl.LspServerManagerImpl
+import com.intellij.platform.dartlsp.util.getOffsetInDocument
+import com.intellij.pom.PomDeclarationSearcher
+import com.intellij.pom.PomNamedTarget
+import com.intellij.pom.PomTarget
+import com.intellij.pom.PomTargetPsiElement
+import com.intellij.psi.PsiElement
+import com.intellij.psi.PsiFile
+import com.intellij.psi.PsiManager
+import com.intellij.psi.impl.FakePsiElement
+import com.intellij.psi.search.searches.DefinitionsScopedSearch
+import com.intellij.util.Consumer
+import com.intellij.util.IconUtil
+import com.intellij.util.Processor
+import javax.swing.Icon
+
+// Backported from 67f5675eadc535e5a1e524db1a1715fe68db8b88 (IJPL-189562).
+// Includes file icons (IJPL-254284 / 587b0c3e) and the action-context check (IJPL-15727 / 34a36be9).
+// Adapted to the local LspServer manager and descriptor URI mapping; remove after the upstream sync includes it.
+/**
+ * The first half of the [Go To Implementation][GotoImplementationAction] feature for LSP-backed files.
+ *
+ * `GotoImplementationHandler` needs a non-null source element from `TargetElementUtil.findTargetElement()`.
+ * LSP-backed files usually have flat PSI without named elements or references, so the standard lookup finds nothing.
+ * This searcher runs inside `TargetElementUtilBase.getNamedElement()` and provides the source element:
+ * a [LspGotoImplementationTarget] that keeps the file and the caret offset.
+ * [LspDefinitionsScopedSearcher] then recognizes this target and asks the LSP server for the implementations.
+ *
+ * A `PomDeclarationSearcher` is used instead of a `TargetElementEvaluatorEx2` on purpose:
+ * all `PomDeclarationSearcher` extensions are iterated,
+ * while only one `TargetElementEvaluatorEx2` per language is ever consulted (see IJPL-189562).
+ */
+internal class LspImplementationDeclarationSearcher : PomDeclarationSearcher() {
+  override fun findDeclarationsAt(element: PsiElement, offsetInElement: Int, consumer: Consumer<in PomTarget>) {
+    // This function is called for many features that need a named element at the offset.
+    // We care only about the "Go To Implementation" action, which the thread context names.
+    if (!LspGotoImplementationTarget.isImplementationAction()) return
+
+    val psiFile = element.containingFile ?: return
+    val project = psiFile.project
+    if (project.isDefault) return
+    val file = psiFile.virtualFile ?: return
+    if (file is VirtualFileWindow) return
+
+    val hasSupportingServer = LspServerManagerImpl.getInstanceImpl(project).getServersWithThisFileOpen(file).any {
+      it.supportsGotoImplementation(file) &&
+      it.descriptor.lspCustomization.goToImplementationCustomizer is LspGoToImplementationSupport
+    }
+    if (!hasSupportingServer) return
+
+    consumer.consume(LspGotoImplementationTarget(psiFile, element.textRange.startOffset + offsetInElement))
+  }
+}
+
+
+/**
+ * The source element for the "Go To Implementation" action in an LSP-backed file.
+ * Keeps the caret offset because `DefinitionsScopedSearch.SearchParameters` transfers only an element.
+ *
+ * The target must not implement `PsiTarget`.
+ * For a `PsiTarget`, the platform `PomDefinitionSearch` reports the navigation element as an implementation.
+ * That self result would win over the LSP results.
+ */
+internal class LspGotoImplementationTarget(val psiFile: PsiFile, val offsetInFile: Int) : PomNamedTarget {
+  companion object {
+    // Dart adapter for the action-context check from IJPL-15727 (34a36be9): keep upstream access in the copied feature.
+    // Remove with the rich-PSI adapter when platform lookup handles resolved references itself.
+    @JvmStatic
+    fun isImplementationAction(): Boolean =
+      ActionUtil.getActionThreadContext()?.actionId == IdeActions.ACTION_GOTO_IMPLEMENTATION
+  }
+
+  /**
+   * The word at the caret. The "Implementations of ..." popup title shows it.
+   */
+  override fun getName(): String = wordAt(psiFile, offsetInFile) ?: psiFile.name
+
+  override fun isValid(): Boolean = psiFile.isValid
+
+  override fun navigate(requestFocus: Boolean) {
+    val virtualFile = psiFile.virtualFile ?: return
+    PsiNavigationSupport.getInstance().createNavigatable(psiFile.project, virtualFile, offsetInFile).navigate(requestFocus)
+  }
+
+  override fun canNavigate(): Boolean = psiFile.virtualFile != null
+
+  override fun canNavigateToSource(): Boolean = canNavigate()
+
+  override fun equals(other: Any?): Boolean =
+    other is LspGotoImplementationTarget && other.psiFile == psiFile && other.offsetInFile == offsetInFile
+
+  override fun hashCode(): Int = 31 * psiFile.hashCode() + offsetInFile
+}
+
+
+/**
+ * An implementation found by the LSP server.
+ * A wrapper is needed because LSP-backed files usually have flat PSI:
+ * `psiFile.findElementAt()` returns the leaf that spans the whole file,
+ * so navigation to that leaf would put the caret at the file start.
+ * This element keeps the exact target offset, and navigation goes to it via [getTextOffset].
+ */
+internal class LspImplementationTargetElement(private val targetPsiFile: PsiFile, private val targetOffset: Int) : FakePsiElement() {
+  override fun getParent(): PsiElement = targetPsiFile
+  override fun getContainingFile(): PsiFile = targetPsiFile
+  override fun getTextOffset(): Int = targetOffset
+  override fun getTextRange(): TextRange = TextRange.from(targetOffset, 0)
+  override fun isValid(): Boolean = targetPsiFile.isValid
+  override fun getName(): String = wordAt(targetPsiFile, targetOffset) ?: targetPsiFile.name
+  override fun getLocationString(): String = targetPsiFile.name
+
+  /**
+   * The popup row icon. The LSP response has no symbol kind, so the target file icon is used.
+   * `ElementBase.getElementIcon()` reads this `ItemPresentation` icon and layers it.
+   */
+  override fun getIcon(open: Boolean): Icon? {
+    val virtualFile = targetPsiFile.virtualFile ?: return null
+    return IconUtil.computeFileIcon(virtualFile, 0, targetPsiFile.project)
+  }
+
+  override fun equals(other: Any?): Boolean =
+    other is LspImplementationTargetElement && other.targetPsiFile == targetPsiFile && other.targetOffset == targetOffset
+
+  override fun hashCode(): Int = 31 * targetPsiFile.hashCode() + targetOffset
+}
+
+
+/**
+ * Returns the word around the offset, or null when the offset does not touch a word.
+ */
+private fun wordAt(psiFile: PsiFile, offsetInFile: Int): String? {
+  val text = psiFile.virtualFile
+               ?.let { FileDocumentManager.getInstance().getCachedDocument(it) }
+               ?.charsSequence
+             ?: return null
+  var start = offsetInFile.coerceIn(0, text.length)
+  var end = start
+  while (start > 0 && Character.isJavaIdentifierPart(text[start - 1])) start--
+  while (end < text.length && Character.isJavaIdentifierPart(text[end])) end++
+  return if (start < end) text.subSequence(start, end).toString() else null
+}
+
+
+/**
+ * The second half of the [Go To Implementation][GotoImplementationAction] feature for LSP-backed files.
+ *
+ * Recognizes the [LspGotoImplementationTarget] source element that [LspImplementationDeclarationSearcher] provided.
+ * Sends the
+ * [textDocument/implementation](https://microsoft.github.io/language-server-protocol/specification/#textDocument_implementation)
+ * request and converts the response to PSI elements in the target files.
+ */
+internal class LspDefinitionsScopedSearcher : QueryExecutorBase<PsiElement, DefinitionsScopedSearch.SearchParameters>(true) {
+  override fun processQuery(queryParameters: DefinitionsScopedSearch.SearchParameters, consumer: Processor<in PsiElement>) {
+    val sourceElement = queryParameters.element as? PomTargetPsiElement ?: return
+    val target = sourceElement.target as? LspGotoImplementationTarget ?: return
+    val file = target.psiFile.virtualFile ?: return
+    val project = queryParameters.project
+    val psiManager = PsiManager.getInstance(project)
+
+    for (lspServer in LspServerManagerImpl.getInstanceImpl(project).getServersWithThisFileOpen(file)) {
+      if (!lspServer.supportsGotoImplementation(file)) continue
+      if (lspServer.descriptor.lspCustomization.goToImplementationCustomizer !is LspGoToImplementationSupport) continue
+
+      val locationLinks = lspServer.requestExecutor.getImplementations(file, target.offsetInFile)
+      for (locationLink in locationLinks) {
+        val targetFile = lspServer.descriptor.findFileByUri(locationLink.targetUri) ?: continue
+        val targetPsiFile = psiManager.findFile(targetFile) ?: continue
+        val range = locationLink.targetSelectionRange ?: locationLink.targetRange
+        val targetElement = range
+                              ?.let { FileDocumentManager.getInstance().getDocument(targetFile) }
+                              ?.let { getOffsetInDocument(it, range.start) }
+                              ?.let { LspImplementationTargetElement(targetPsiFile, it) }
+                            ?: targetPsiFile
+        if (!consumer.process(targetElement)) return
+      }
+    }
+  }
+}
+'''
 
 if __name__ == "__main__":
     main()

@@ -17,6 +17,7 @@ import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.platform.dartlsp.api.Lsp4jClient
 import com.intellij.platform.dartlsp.api.Lsp4jServer
 import com.intellij.platform.dartlsp.api.LspCommunicationChannel
+import com.intellij.platform.dartlsp.api.LspServer
 import com.intellij.platform.dartlsp.api.LspServerListener
 import com.intellij.platform.dartlsp.api.LspServerNotificationsHandler
 import com.intellij.platform.dartlsp.api.ProjectWideLspServerDescriptor
@@ -25,8 +26,6 @@ import com.jetbrains.lang.dart.analyzer.getDartFileInfo
 import com.jetbrains.lang.dart.ide.completion.DartColorIcon
 import com.jetbrains.lang.dart.ide.completion.DartCompletionColorResolver
 import com.jetbrains.lang.dart.ide.errorTreeView.DartProblemsView
-import com.intellij.platform.dartlsp.api.customization.LspCallHierarchyCustomizer
-import com.intellij.platform.dartlsp.api.customization.LspCallHierarchyDisabled
 import com.intellij.platform.dartlsp.api.customization.LspCallHierarchySupport
 import com.intellij.platform.dartlsp.api.customization.LspCodeActionsCustomizer
 import com.intellij.platform.dartlsp.api.customization.LspCodeActionsDisabled
@@ -53,15 +52,23 @@ import com.intellij.platform.dartlsp.api.customization.LspFindReferencesCustomiz
 import com.intellij.platform.dartlsp.api.customization.LspFindReferencesDisabled
 import com.intellij.platform.dartlsp.api.customization.LspFindReferencesSupport
 import com.intellij.platform.dartlsp.api.customization.LspFoldingRangeDisabled
+import com.intellij.platform.dartlsp.api.customization.LspFormattingCustomizer
 import com.intellij.platform.dartlsp.api.customization.LspFormattingDisabled
+import com.intellij.platform.dartlsp.api.customization.LspFormattingSupport
 import com.intellij.platform.dartlsp.api.customization.LspGoToDefinitionCustomizer
 import com.intellij.platform.dartlsp.api.customization.LspGoToDefinitionDisabled
 import com.intellij.platform.dartlsp.api.customization.LspGoToDefinitionSupport
+import com.intellij.platform.dartlsp.api.customization.LspGoToImplementationCustomizer
+import com.intellij.platform.dartlsp.api.customization.LspGoToImplementationDisabled
+import com.intellij.platform.dartlsp.api.customization.LspGoToImplementationSupport
 import com.intellij.platform.dartlsp.api.customization.LspGoToTypeDefinitionSupport
 import com.intellij.platform.dartlsp.api.customization.LspHoverSupport
 import com.intellij.platform.dartlsp.api.customization.LspInlayHintCustomizer
 import com.intellij.platform.dartlsp.api.customization.LspInlayHintDisabled
+import com.intellij.platform.dartlsp.api.customization.LspIntentionAction
+import com.intellij.platform.dartlsp.api.customization.LspOptimizeImportsCustomizer
 import com.intellij.platform.dartlsp.api.customization.LspOptimizeImportsDisabled
+import com.intellij.platform.dartlsp.api.customization.LspOptimizeImportsSupport
 import com.intellij.platform.dartlsp.api.customization.LspRenameDisabled
 import com.intellij.platform.dartlsp.api.customization.LspSelectionRangeDisabled
 import com.intellij.platform.dartlsp.api.customization.LspSemanticTokensCustomizer
@@ -80,20 +87,18 @@ import com.jetbrains.lang.dart.highlight.DartSyntaxHighlighterColors
 import com.jetbrains.lang.dart.ide.toolingDaemon.DartToolingDaemonService
 import com.jetbrains.lang.dart.sdk.DartConfigurable
 import org.eclipse.lsp4j.ClientCapabilities
+import org.eclipse.lsp4j.CodeAction
+import org.eclipse.lsp4j.CodeActionKind
 import org.eclipse.lsp4j.CompletionItem
 import org.eclipse.lsp4j.CompletionItemKind
 import org.eclipse.lsp4j.ConfigurationItem
-import org.eclipse.lsp4j.FileOperationsWorkspaceCapabilities
 import org.eclipse.lsp4j.InitializeResult
 import org.eclipse.lsp4j.PublishDiagnosticsCapabilities
 import org.eclipse.lsp4j.PublishDiagnosticsParams
 import org.eclipse.lsp4j.SemanticTokenModifiers
 import org.eclipse.lsp4j.SemanticTokenTypes
 import org.eclipse.lsp4j.TextDocumentClientCapabilities
-import org.eclipse.lsp4j.WorkspaceClientCapabilities
 import javax.swing.Icon
-
-private const val DART_CONFIGURATION_SECTION = "dart"
 
 /**
  * Configuration descriptor that defines how the JetBrains LSP client communicates with the Dart Bridge server.
@@ -124,10 +129,6 @@ class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor
 
     override val clientCapabilities: ClientCapabilities
         get() = super.clientCapabilities.apply {
-            val ws = workspace ?: WorkspaceClientCapabilities().also { workspace = it }
-            ws.fileOperations = FileOperationsWorkspaceCapabilities().apply {
-                willRename = true
-            }
             val td = textDocument ?: TextDocumentClientCapabilities().also { textDocument = it }
             val pd = td.publishDiagnostics ?: PublishDiagnosticsCapabilities().also { td.publishDiagnostics = it }
             pd.relatedInformation = true
@@ -138,10 +139,10 @@ class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor
     override fun createInitializationOptions(): Any = mapOf("closingLabels" to true)
 
     override fun getWorkspaceConfiguration(item: ConfigurationItem): Any? {
-        if (item.section == DART_CONFIGURATION_SECTION) {
-            return DartLspInlayHintsConfiguration.buildDartSection().also { dartSection ->
-                DartLspConfigurationSync.getInstance(project).configurationSentToServer(dartSection)
-            }
+        if (item.section == DartLspWorkspaceConfiguration.SECTION) {
+            val section = DartLspWorkspaceConfiguration.buildDartSection(project)
+            DartLspConfigurationSync.getInstance(project).configurationSentToServer(section)
+            return section
         }
         return super.getWorkspaceConfiguration(item)
     }
@@ -197,6 +198,12 @@ class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor
                 LspGoToDefinitionDisabled
             }
         override val goToTypeDefinitionCustomizer = LspGoToTypeDefinitionSupport()
+        override val goToImplementationCustomizer: LspGoToImplementationCustomizer
+            get() = if (DartConfigurable.isExperimentalLspFeaturesEnabled(project)) {
+                LspGoToImplementationSupport()
+            } else {
+                LspGoToImplementationDisabled
+            }
         override val completionCustomizer: LspCompletionCustomizer
             get() = if (DartAnalysisServerService.isLspCompletionEnabled(project)) {
                 completionSupport
@@ -217,7 +224,7 @@ class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor
             }
         override val codeActionsCustomizer: LspCodeActionsCustomizer
             get() = if (DartConfigurable.isLspCodeActionsEnabled(project)) {
-                LspCodeActionsSupport()
+                DartLspCodeActionsSupport
             } else {
                 LspCodeActionsDisabled
             }
@@ -227,14 +234,24 @@ class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor
             } else {
                 LspCommandsDisabled
             }
-        override val formattingCustomizer = LspFormattingDisabled
+        override val formattingCustomizer: LspFormattingCustomizer
+            get() = if (DartConfigurable.isExperimentalLspFeaturesEnabled(project)) {
+                DartLspFormattingSupport
+            } else {
+                LspFormattingDisabled
+            }
         override val findReferencesCustomizer: LspFindReferencesCustomizer
             get() = if (DartAnalysisServerService.isLspReferencesEnabled(project)) {
                 LspFindReferencesSupport()
             } else {
                 LspFindReferencesDisabled
             }
-        override val optimizeImportsCustomizer = LspOptimizeImportsDisabled
+        override val optimizeImportsCustomizer: LspOptimizeImportsCustomizer
+            get() = if (DartConfigurable.isLspCodeActionsEnabled(project)) {
+                LspOptimizeImportsSupport()
+            } else {
+                LspOptimizeImportsDisabled
+            }
         override val documentColorCustomizer = LspDocumentColorDisabled
         override val documentLinkCustomizer = LspDocumentLinkDisabled
         override val foldingRangeCustomizer = LspFoldingRangeDisabled
@@ -262,17 +279,43 @@ class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor
                 LspDocumentSymbolDisabled
             }
         override val workspaceSymbolCustomizer = LspWorkspaceSymbolDisabled
-        override val callHierarchyCustomizer: LspCallHierarchyCustomizer
-            get() = if (DartConfigurable.isExperimentalLspFeaturesEnabled(project)) {
-                LspCallHierarchySupport()
-            } else {
-                LspCallHierarchyDisabled
-            }
+        override val callHierarchyCustomizer = LspCallHierarchySupport()
         override val typeHierarchyCustomizer = LspTypeHierarchySupport()
 
         override val selectionRangeCustomizer = LspSelectionRangeDisabled
         override val codeLensCustomizer = LspCodeLensDisabled
         override val renameCustomizer = LspRenameDisabled
+    }
+}
+
+private object DartLspFormattingSupport : LspFormattingSupport() {
+    override fun shouldFormatThisFileExclusivelyByServer(
+        file: VirtualFile,
+        ideCanFormatThisFileItself: Boolean,
+        serverExplicitlyWantsToFormatThisFile: Boolean
+    ): Boolean = file.isInLocalFileSystem && file.extension.equals("dart", ignoreCase = true)
+}
+
+object DartLspCodeActionsSupport : LspCodeActionsSupport() {
+    /**
+     * Excludes whole-file LSP `Source` code actions (`source` and `source.*`, such as
+     * `source.sortMembers`, `source.organizeImports`, and `source.fixAll`) from the `Alt+Enter`
+     * intention menu (dart-lang/sdk#64939).
+     *
+     * JetBrains' `LspIntentionActionService` requests `textDocument/codeAction` with `only = null`
+     * and only filters out `quickfix*`, so whole-file `Source` actions otherwise crowd cursor-specific
+     * assists/refactorings and consume slots in the fixed `LspIntention0..14` pool. Whole-file Organize
+     * Imports and Sort Members have dedicated IDE actions under the **Code** menu, and per-diagnostic
+     * quick fixes (including "Fix all '<lint>' in file", which uses `quickfix.*`) go through
+     * [createQuickFix] and remain untouched.
+     */
+    override fun createIntentionAction(lspServer: LspServer, codeAction: CodeAction): LspIntentionAction? {
+        if (codeAction.kind == CodeActionKind.Source ||
+            codeAction.kind?.startsWith("${CodeActionKind.Source}.") == true
+        ) {
+            return null
+        }
+        return super.createIntentionAction(lspServer, codeAction)
     }
 }
 

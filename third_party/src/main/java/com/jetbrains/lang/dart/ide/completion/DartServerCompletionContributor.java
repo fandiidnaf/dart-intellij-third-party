@@ -22,7 +22,6 @@ import com.intellij.openapi.actionSystem.IdeActions;
 import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.editor.Document;
 import com.intellij.openapi.editor.Editor;
-import com.intellij.openapi.fileEditor.FileDocumentManager;
 import com.intellij.openapi.keymap.KeymapUtil;
 import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.project.Project;
@@ -31,7 +30,6 @@ import com.intellij.openapi.util.TextRange;
 import com.intellij.openapi.util.text.StringUtil;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.psi.*;
-import com.intellij.psi.impl.source.resolve.reference.impl.PsiMultiReference;
 import com.intellij.refactoring.util.CommonRefactoringUtil;
 import com.intellij.ui.IconManager;
 import com.intellij.ui.LayeredIcon;
@@ -82,6 +80,10 @@ public final class DartServerCompletionContributor extends CompletionContributor
                final PsiFile originalFile = parameters.getOriginalFile();
                final Project project = originalFile.getProject();
 
+               if (originalFile instanceof DartExpressionCodeFragment || DartAnalysisServerService.isLspCompletionEnabled(project)) {
+                 return;
+               }
+
                if (originalResultSet.getPrefixMatcher().getPrefix().isEmpty() &&
                    isRightAfterBadIdentifier(parameters.getEditor().getDocument().getImmutableCharSequence(), parameters.getOffset())) {
                  return;
@@ -92,16 +94,6 @@ public final class DartServerCompletionContributor extends CompletionContributor
                final CompletionResultSet resultSet = uriPrefix != null
                                                      ? originalResultSet.withRelevanceSorter(sorter).withPrefixMatcher(uriPrefix)
                                                      : originalResultSet.withRelevanceSorter(sorter);
-
-               // If completion is requested in "Evaluate Expression" dialog or when editing a breakpoint condition, use runtime completion.
-               if (originalFile instanceof DartExpressionCodeFragment) {
-                 appendRuntimeCompletion(parameters, resultSet);
-                 return;
-               }
-
-               if (DartAnalysisServerService.isLspCompletionEnabled(project)) {
-                 return;
-               }
 
                VirtualFile file = DartResolveUtil.getRealVirtualFile(originalFile);
                if (file instanceof VirtualFileWindow) {
@@ -273,38 +265,6 @@ public final class DartServerCompletionContributor extends CompletionContributor
     return !Character.isJavaIdentifierStart(text.charAt(currentOffset));
   }
 
-  private static void appendRuntimeCompletion(@NotNull CompletionParameters parameters,
-                                              @NotNull CompletionResultSet resultSet) {
-    final PsiFile originalFile = parameters.getOriginalFile();
-    final Project project = originalFile.getProject();
-    final PsiElement contextElement = originalFile.getContext();
-    if (contextElement == null) {
-      return;
-    }
-
-    final VirtualFile contextFile = contextElement.getContainingFile().getVirtualFile();
-    final int contextOffset = contextElement.getTextOffset();
-
-    final Document dummyDocument = FileDocumentManager.getInstance().getDocument(originalFile.getVirtualFile());
-    if (dummyDocument == null) {
-      return;
-    }
-
-    final String code = dummyDocument.getText();
-    final int codeOffset = parameters.getOffset();
-
-    final DartAnalysisServerService das = DartAnalysisServerService.getInstance(project);
-    final Pair<List<CompletionSuggestion>, List<RuntimeCompletionExpression>> completionResult =
-      das.execution_getSuggestions(code, codeOffset,
-                                   contextFile, contextOffset,
-                                   Collections.emptyList(), Collections.emptyList());
-    if (completionResult != null && completionResult.getFirst() != null) {
-      for (CompletionSuggestion suggestion : completionResult.getFirst()) {
-        resultSet.addElement(createLookupElementAskingExtensions(project, suggestion, null, null));
-      }
-    }
-  }
-
   private static CompletionSorter createSorter(@NotNull CompletionParameters parameters, @NotNull PrefixMatcher prefixMatcher) {
     final LookupElementWeigher dartWeigher = new LookupElementWeigher("dartRelevance", true, false) {
       @Override
@@ -375,60 +335,6 @@ public final class DartServerCompletionContributor extends CompletionContributor
     }
 
     return null;
-  }
-
-  @Override
-  public void beforeCompletion(@NotNull CompletionInitializationContext context) {
-    if (DartAnalysisServerService.isLspCompletionEnabled(context.getProject()) &&
-        !(context.getFile() instanceof DartExpressionCodeFragment)) {
-      return;
-    }
-    final PsiElement psiElement = context.getFile().findElementAt(context.getStartOffset());
-    final PsiElement parent = psiElement != null ? psiElement.getParent() : null;
-    if (parent instanceof DartStringLiteralExpression) {
-      final PsiElement parentParent = parent.getParent();
-      if (parentParent instanceof DartUriElement) {
-        final Pair<String, TextRange> uriAndRange = ((DartUriElement)parentParent).getUriStringAndItsRange();
-        context.setReplacementOffset(parentParent.getTextRange().getStartOffset() + uriAndRange.second.getEndOffset());
-      }
-      else {
-        // If replacement context is not set explicitly then com.intellij.codeInsight.completion.CompletionProgressIndicator#duringCompletion
-        // implementation looks for the reference at caret and on Tab replaces the whole reference.
-        // angular_analyzer_plugin provides angular-specific completion inside Dart string literals. Without the following hack Tab replaces
-        // too much useful text. This hack is not ideal though as it may leave a piece of tail not replaced.
-        // TODO: use replacementLength received from the server
-        context.setReplacementOffset(context.getReplacementOffset());
-      }
-    }
-    else {
-      PsiReference reference = context.getFile().findReferenceAt(context.getStartOffset());
-      if (reference instanceof PsiMultiReference && ((PsiMultiReference)reference).getReferences().length > 0) {
-        reference.getRangeInElement(); // to ensure that references are sorted by range
-        reference = ((PsiMultiReference)reference).getReferences()[0];
-      }
-      if (reference instanceof DartNewExpression) {
-        // historically DartNewExpression is a reference; it can appear here only in situation like new Foo(o.<caret>);
-        // without the following hack closing paren is replaced on Tab. We won't get here if at least one symbol after dot typed.
-        if (((DartNewExpression) reference).getLastChild() instanceof PsiErrorElement) {
-          // f(.new) or f(.named) - we want default replacement logic
-        } else {
-          context.setReplacementOffset(context.getStartOffset());
-        }
-      } else if (reference instanceof DartParenthesizedExpression ||
-          reference instanceof DartListLiteralExpression ||
-          reference instanceof DartSetOrMapLiteralExpression) {
-        context.setReplacementOffset(context.getStartOffset());
-      }
-      if (reference instanceof DartReferenceExpression) {
-        final PsiElement firstChild = ((DartReferenceExpression)reference).getFirstChild();
-        final PsiElement lastChild = ((DartReferenceExpression)reference).getLastChild();
-        if (firstChild != lastChild &&
-            lastChild instanceof PsiErrorElement &&
-            context.getStartOffset() <= firstChild.getTextRange().getEndOffset()) {
-          context.setReplacementOffset(firstChild.getTextRange().getEndOffset());
-        }
-      }
-    }
   }
 
   private static Icon applyOverlay(Icon base, boolean condition, Icon overlay) {
