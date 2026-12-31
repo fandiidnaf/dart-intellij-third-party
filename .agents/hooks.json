@@ -1,0 +1,11 @@
+{
+  "loop-verify": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "bash ../scripts/loop/adapters/antigravity-stop.sh",
+        "timeout": 120
+      }
+    ]
+  }
+}

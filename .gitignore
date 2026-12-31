@@ -6,3 +6,5 @@
 test_sample_app/
 /dart-sdk/
 .dart_tool/
+.claude/settings.local.json
+.agy-profile

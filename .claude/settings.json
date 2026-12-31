@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash scripts/loop/adapters/claude-stop.sh",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
+  }
+}
