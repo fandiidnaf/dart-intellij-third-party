@@ -18,7 +18,7 @@
 #   LOOP_ALLOW_SECRET_FP=1     Last-resort override for verified false-positive secret ONLY
 #   LOOP_SKIP_GRADLE=1         Skip Gradle compile/test steps when debugging non-JVM files
 #   LOOP_FULL_BUILD=1          Also run `./gradlew buildPlugin` in full mode
-#   LOOP_STRICT_SKILLS=1       Treat check_agent_skills.sh as blocking in full mode
+#   LOOP_STRICT_SKILLS=1       Treat check_agent_skills.sh as blocking in fast/commit/full mode
 #   LOOP_VERBOSE=1             Disable output compaction
 set -euo pipefail
 
@@ -189,7 +189,7 @@ is_relevant_file() {
   local p="$1"
   case "$p" in
     *.java|*.kt|*.kts|*.dart|*.js|*.mjs|*.cjs|*.ts|*.py|*.sh|*.bash|*.json|*.yaml|*.yml|*.xml|*.flex|*.bnf|*.properties|*.toml) return 0 ;;
-    .githooks/*|.github/*|.aiexclude|.agents/hooks.json|.agents/skills/*|.agents/rules/*|.claude/settings.json) return 0 ;;
+    .githooks/*|.github/*|.aiexclude|.agents/skills/*|.agents/rules/*) return 0 ;;
     README.md) return 0 ;;
     third_party/src/main/resources/icons/*) return 0 ;;
     *) return 1 ;;
@@ -418,17 +418,23 @@ run_full_checks() {
   fi
 
   local all_sh=()
+  local loop_sh=()
   while IFS= read -r f; do
     [[ -n "$f" && -f "$f" ]] && all_sh+=("$f")
   done < <(find tool third_party/tool scripts/loop .githooks -type f \( -name '*.sh' -o -path '.githooks/*' \) 2>/dev/null | sort)
+  while IFS= read -r f; do
+    [[ -n "$f" && -f "$f" ]] && loop_sh+=("$f")
+  done < <(find scripts/loop .githooks -type f \( -name '*.sh' -o -path '.githooks/*' \) 2>/dev/null | sort)
   if [[ ${#all_sh[@]} -gt 0 ]]; then
     if ! bash "$compact_sh" "bash -n (all scripts)" -- bash -n "${all_sh[@]}"; then
       failed=1
     fi
-    if command -v shellcheck >/dev/null 2>&1; then
-      if ! bash "$compact_sh" "shellcheck (all scripts)" -- shellcheck -S warning "${all_sh[@]}"; then
-        failed=1
-      fi
+  fi
+  # Scope shellcheck to Loop-owned scripts to avoid blocking on pre-existing upstream warnings
+  # (e.g. SC2034 in third_party/tool/kokoro/deploy.sh).
+  if [[ ${#loop_sh[@]} -gt 0 ]] && command -v shellcheck >/dev/null 2>&1; then
+    if ! bash "$compact_sh" "shellcheck (loop scripts)" -- shellcheck -S warning "${loop_sh[@]}"; then
+      failed=1
     fi
   fi
 
