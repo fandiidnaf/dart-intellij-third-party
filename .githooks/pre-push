@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${LOOP_SKIP:-0}" == "1" ]]; then
+  echo "[loop] WARN: pre-push skipped via LOOP_SKIP=1 (CI will still enforce)." >&2
+  exit 0
+fi
+repo_root="$(git rev-parse --show-toplevel)"
+exec bash "${repo_root}/scripts/loop/verify.sh" full
