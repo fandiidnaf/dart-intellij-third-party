@@ -150,3 +150,41 @@ To keep the repository lightweight on disk after verification:
    git push origin v<pluginVersion>
    ```
    **Never** push to `upstream`.
+
+---
+
+## 4. Loop Engineering Verification Setup
+
+This fork uses a **Strict** agent-agnostic outer loop centered on [`scripts/loop/verify.sh`](scripts/loop/verify.sh).
+
+### One-Time Local Setup
+Git hooks do not activate automatically on clone. Enable them once per clone:
+```bash
+git config core.hooksPath .githooks
+```
+- **Platform note**: Requires `bash` and `python3` (macOS, Linux, WSL, or Git Bash on Windows).
+- **Personal AI-harness overrides**: Place local-only settings in gitignored files (e.g., `.claude/settings.local.json`), not shared configs (`.agents/hooks.json`, `.claude/settings.json`).
+
+### Manual Commands
+```bash
+bash scripts/loop/verify.sh fast           # Diff-scoped rapid checks + review reminder (Stop hook target <= 20s)
+bash scripts/loop/verify.sh commit         # Staged/diff checks + secret scan + review-marker gate (pre-commit)
+bash scripts/loop/verify.sh full           # Full verification suite (pre-push / CI)
+bash scripts/loop/verify.sh mark-reviewed  # Record review approval hash after fresh-context review
+bash scripts/loop/verify.sh status         # Show detected tools and active settings
+```
+
+### Independent Review Gate (`Strict`)
+When a commit diff touches `>= 80` logic lines, `>= 3` logic files, or sensitive paths (`lsp/`, `build.gradle.kts`, `.github/`, `.githooks/`, `scripts/loop/`), `verify.sh commit` requires a matching review marker recorded after an isolated read-only review using [`scripts/loop/review-prompt.md`](scripts/loop/review-prompt.md) (max 2 rounds).
+
+### Strictly Separated Override Flags
+- `LOOP_SKIP=1` — Emergency WIP bypass for hooks (prints loud warning; CI still enforces).
+- `LOOP_ALLOW_SUPPRESS=1` — Allow newly added lint/type suppressions & style rules only.
+- `LOOP_ALLOW_TEST_REMOVAL=1` — Allow test skips or net assertion deletions only.
+- `LOOP_ALLOW_VENDOR_EDIT=1` — Allow direct edits to generated/vendored paths only.
+- `LOOP_SKIP_REVIEW=1` — Bypass the commit review-marker gate only (prints loud warning).
+- `LOOP_SKIP_GRADLE=1` — Skip Gradle compile/test tasks while debugging non-JVM changes.
+- `LOOP_FULL_BUILD=1` — Also run `./gradlew buildPlugin` during `verify.sh full`.
+- `LOOP_STRICT_SKILLS=1` — Treat `tool/check_agent_skills.sh` as blocking across `fast`/`commit`/`full` (currently warns by default due to custom-fork `sync-custom-fork`).
+- `LOOP_ALLOW_SECRET_FP=1` — Last-resort override for verified false-positive secret findings **only**. No other flag can disable secret scanning.
+- `LOOP_VERBOSE=1` — Disable error output compaction.
